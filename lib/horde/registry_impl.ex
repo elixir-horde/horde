@@ -247,6 +247,35 @@ defmodule Horde.RegistryImpl do
     state
   end
 
+  defp process_diff(state, {:remove, {:key, key}}) do
+    with [{^key, member, {pid, value}}] <- :ets.lookup(state.keys_ets_table, key),
+         true <- node(pid) == node(),
+         true <- member == fully_qualified_name(state.name),
+         true <- Process.alive?(pid) do
+      # I am the holder registry and live holder but CRDT says empty
+      # (e.g. a peer's cleanup drop wiped my dots as a side effect). Defend
+      # by re-putting. Voluntary unregister/exit already cleared local ETS
+      # synchronously, so they fall through to delete. Replicas (different
+      # member) always delete, even if pid happens to be local-alive in
+      # same-VM multi-registry tests.
+      DeltaCrdt.put(
+        crdt_name(state.name),
+        {:key, key},
+        {member, pid, value},
+        :infinity
+      )
+    else
+      _ -> unregister_local(state, key)
+    end
+
+    state
+  end
+
+  defp process_diff(state, {:add, {:registry, key}, value}) do
+    :ets.insert(state.registry_ets_table, {key, value})
+    state
+  end
+
   # A global CRDT cleanup is only safe when a confirmed live process can
   # immediately re-publish the registration. Unavailable remote nodes remain
   # unknown and must never be treated as dead.
@@ -300,35 +329,6 @@ defmodule Horde.RegistryImpl do
   defp insert_key(state, key, member, pid, value) do
     add_key_to_pids_table(state, pid, key)
     :ets.insert(state.keys_ets_table, {key, member, {pid, value}})
-  end
-
-  defp process_diff(state, {:remove, {:key, key}}) do
-    with [{^key, member, {pid, value}}] <- :ets.lookup(state.keys_ets_table, key),
-         true <- node(pid) == node(),
-         true <- member == fully_qualified_name(state.name),
-         true <- Process.alive?(pid) do
-      # I am the holder registry and live holder but CRDT says empty
-      # (e.g. a peer's cleanup drop wiped my dots as a side effect). Defend
-      # by re-putting. Voluntary unregister/exit already cleared local ETS
-      # synchronously, so they fall through to delete. Replicas (different
-      # member) always delete, even if pid happens to be local-alive in
-      # same-VM multi-registry tests.
-      DeltaCrdt.put(
-        crdt_name(state.name),
-        {:key, key},
-        {member, pid, value},
-        :infinity
-      )
-    else
-      _ -> unregister_local(state, key)
-    end
-
-    state
-  end
-
-  defp process_diff(state, {:add, {:registry, key}, value}) do
-    :ets.insert(state.registry_ets_table, {key, value})
-    state
   end
 
   defp add_key_to_pids_table(state, pid, key) do
