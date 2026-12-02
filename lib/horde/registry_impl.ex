@@ -16,7 +16,8 @@ defmodule Horde.RegistryImpl do
             pids_ets_table: atom() | nil,
             keys_ets_table: atom() | nil,
             members_ets_table: atom() | nil,
-            listeners: [atom()]
+            listeners: [atom()],
+            transport: module()
           }
 
     defstruct name: nil,
@@ -26,7 +27,8 @@ defmodule Horde.RegistryImpl do
               pids_ets_table: nil,
               keys_ets_table: nil,
               members_ets_table: nil,
-              listeners: []
+              listeners: [],
+              transport: Horde.ClusterTransport.Erlang
   end
 
   @spec child_spec(options :: list()) :: Supervisor.child_spec()
@@ -91,7 +93,8 @@ defmodule Horde.RegistryImpl do
       pids_ets_table: pids_name,
       keys_ets_table: keys_name,
       members_ets_table: members_name,
-      listeners: listeners
+      listeners: listeners,
+      transport: Keyword.get(opts, :transport, Horde.ClusterTransport.Erlang)
     }
 
     state =
@@ -210,8 +213,17 @@ defmodule Horde.RegistryImpl do
 
   defp process_diff(state, {:add, {:key, key}, {member, pid, value}}) do
     case :ets.lookup(state.keys_ets_table, key) do
-      [{^key, _member, {other_pid, other_value}}] when other_pid != pid ->
-        case resolve_key_conflict(state, key, member, pid, value, other_pid, other_value) do
+      [{^key, other_member, {other_pid, other_value}}] when other_pid != pid ->
+        case resolve_key_conflict(
+               state,
+               key,
+               member,
+               pid,
+               value,
+               other_member,
+               other_pid,
+               other_value
+             ) do
           :inserted ->
             link_local_pid(pid)
 
@@ -235,42 +247,54 @@ defmodule Horde.RegistryImpl do
     state
   end
 
-  # Two processes claim the same key. Entries that are not alive never evict
-  # a live holder; a live process takes over silently (cleaning the pids
-  # entry + notifying listeners) and purges the dead dots globally so
-  # survivors blocked by LWW (dead timestamp larger after VM restart) flip
-  # to the live value. Only a genuine conflict between two live processes
-  # kills the incumbent. Dead with no live contender anywhere is retained
-  # (hidden from lookup) — no deletion without a live holder for that key.
-  defp resolve_key_conflict(state, key, member, pid, value, other_pid, other_value) do
-    case {process_alive?(pid), process_alive?(other_pid)} do
-      {true, true} ->
+  # A global CRDT cleanup is only safe when a confirmed live process can
+  # immediately re-publish the registration. Unavailable remote nodes remain
+  # unknown and must never be treated as dead.
+  defp resolve_key_conflict(
+         state,
+         key,
+         member,
+         pid,
+         value,
+         other_member,
+         other_pid,
+         other_value
+       ) do
+    case {process_status(state, pid), process_status(state, other_pid)} do
+      {:alive, :alive} ->
         unregister_local(state, key, other_pid)
         Process.exit(other_pid, {:name_conflict, {key, other_value}, state.name, pid})
         insert_key(state, key, member, pid, value)
         :inserted
 
-      {true, false} ->
+      {:alive, :dead} ->
         unregister_local(state, key, other_pid)
         insert_key(state, key, member, pid, value)
-        # Purge the dead dots that outranked the live value in LWW.
-        # Survivors holding only the dead entry flip to the live value
-        # (or empty, then live via re-put below). The purge also wipes the
-        # live dots known locally as a side effect; the holder defends via
-        # re-put on remove.
-        DeltaCrdt.drop(crdt_name(state.name), [{:key, key}], :infinity)
+        republish_live_entry(state, key, member, pid, value)
         :inserted
 
-      {false, true} ->
-        # Incoming dead for a key I hold live (e.g. stale larger timestamp
-        # arriving after restart). Keep the live locally and purge the dead
-        # dots globally so survivors flip to live. No ETS change, no notify.
-        DeltaCrdt.drop(crdt_name(state.name), [{:key, key}], :infinity)
+      {:alive, :unknown} ->
+        unregister_local(state, key, other_pid)
+        insert_key(state, key, member, pid, value)
+        republish_live_entry(state, key, member, pid, value)
+        :inserted
+
+      {:dead, :alive} ->
+        republish_live_entry(state, key, other_member, other_pid, other_value)
         :dropped
 
-      {false, _} ->
+      {:unknown, :alive} ->
+        republish_live_entry(state, key, other_member, other_pid, other_value)
+        :dropped
+
+      {_incoming_status, _existing_status} ->
         :dropped
     end
+  end
+
+  defp republish_live_entry(state, key, member, pid, value) do
+    DeltaCrdt.drop(crdt_name(state.name), [{:key, key}], :infinity)
+    DeltaCrdt.put(crdt_name(state.name), {:key, key}, {member, pid, value}, :infinity)
   end
 
   defp insert_key(state, key, member, pid, value) do
@@ -339,8 +363,12 @@ defmodule Horde.RegistryImpl do
 
   defp link_local_pid(_pid), do: nil
 
-  defp process_alive?(pid) do
-    Horde.ClusterTransport.Erlang.process_alive?(pid)
+  defp process_status(state, pid) do
+    if function_exported?(state.transport, :process_status, 1) do
+      state.transport.process_status(pid)
+    else
+      if state.transport.process_alive?(pid), do: :alive, else: :unknown
+    end
   end
 
   def handle_call({:set_members, members}, _from, state) do

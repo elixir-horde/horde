@@ -2,6 +2,26 @@ defmodule RegistryTest do
   use ExUnit.Case
   doctest Horde.Registry
 
+  defmodule TestTransport do
+    @behaviour Horde.ClusterTransport
+
+    @impl true
+    def members, do: []
+
+    @impl true
+    def process_status(pid) do
+      :persistent_term.get({__MODULE__, pid}, :alive)
+    end
+
+    @impl true
+    def process_alive?(pid), do: process_status(pid) == :alive
+
+    @impl true
+    def call(_node, _module, _function, _args, _timeout), do: raise("not implemented")
+
+    def put_status(pid, status), do: :persistent_term.put({__MODULE__, pid}, status)
+  end
+
   def processes(registry) when is_atom(registry) do
     :ets.match(:"keys_#{registry}", :"$1") |> Map.new(fn [{k, _m, v}] -> {k, v} end)
   end
@@ -987,11 +1007,7 @@ defmodule RegistryTest do
           delta_crdt_options: [sync_interval: 20]
         )
 
-      %{pid: old_pid} =
-        Task.async(fn ->
-          Horde.Registry.register(reg2, "key", nil)
-          Process.sleep(1_000)
-        end)
+      old_pid = start_registered_process(reg2, "key", nil)
 
       Process.sleep(200)
       assert [{^old_pid, nil}] = Horde.Registry.lookup(reg1, "key")
@@ -1035,6 +1051,79 @@ defmodule RegistryTest do
       Task.await(task)
       assert_receive {:register, ^reg, :task, ^task_pid, :task_value}, 200
       assert_receive {:unregister, ^reg, :task, ^task_pid}, 200
+    end
+
+    test "an unavailable incumbent does not block a live registration" do
+      registry = start_registry(keys: :unique, transport: TestTransport)
+      existing_pid = start_registered_process(registry, "key", :old)
+      incoming_pid = start_registered_process(registry, "other", :new)
+      this_node = node()
+
+      TestTransport.put_status(existing_pid, :unknown)
+      TestTransport.put_status(incoming_pid, :alive)
+
+      send(
+        registry,
+        {:crdt_update, [{:add, {:key, "key"}, {{registry, this_node}, incoming_pid, :new}}]}
+      )
+
+      assert [{^incoming_pid, :new}] =
+               await_lookup(registry, "key", [{incoming_pid, :new}])
+
+      assert {{^registry, ^this_node}, ^incoming_pid, :new} =
+               DeltaCrdt.get(:"#{registry}.Crdt", {:key, "key"})
+
+      Process.exit(existing_pid, :kill)
+      Process.exit(incoming_pid, :kill)
+    end
+
+    test "an unavailable incoming process does not replace a live incumbent" do
+      registry = start_registry(keys: :unique, transport: TestTransport)
+      existing_pid = start_registered_process(registry, "key", :old)
+      incoming_pid = start_registered_process(registry, "other", :new)
+      this_node = node()
+
+      TestTransport.put_status(existing_pid, :alive)
+      TestTransport.put_status(incoming_pid, :unknown)
+
+      send(
+        registry,
+        {:crdt_update, [{:add, {:key, "key"}, {{registry, this_node}, incoming_pid, :new}}]}
+      )
+
+      assert [{^existing_pid, :old}] =
+               await_lookup(registry, "key", [{existing_pid, :old}])
+
+      assert {{^registry, ^this_node}, ^existing_pid, :old} =
+               DeltaCrdt.get(:"#{registry}.Crdt", {:key, "key"})
+
+      Process.exit(existing_pid, :kill)
+      Process.exit(incoming_pid, :kill)
+    end
+
+    test "query and dispatch APIs hide unavailable registrations" do
+      registry = start_registry(keys: :unique, transport: TestTransport)
+      pid = start_registered_process(registry, "key", :value)
+      parent = self()
+
+      TestTransport.put_status(pid, :unknown)
+
+      assert [] = Horde.Registry.lookup(registry, "key")
+      assert 0 = Horde.Registry.count(registry)
+      assert [] = Horde.Registry.keys(registry, pid)
+      assert [] = Horde.Registry.match(registry, "key", :_)
+      assert 0 = Horde.Registry.count_match(registry, "key", :_)
+      assert [] = Horde.Registry.select(registry, [{{"key", :"$1", :"$2"}, [], [:"$$"]}])
+
+      assert :ok =
+               Horde.Registry.dispatch(
+                 registry,
+                 "key",
+                 fn _entries -> send(parent, :dispatched) end
+               )
+
+      refute_receive :dispatched
+      Process.exit(pid, :kill)
     end
 
     test "receives :register and :unregister from another node" do

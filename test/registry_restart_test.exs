@@ -96,7 +96,8 @@ defmodule RegistryRestartTest do
   end
 
   defp select_pids(node) do
-    :erpc.call(node, Horde.Registry, :select, [TestReg, [{{:key, :"$1", :_}, [], [:"$1"]}]])
+    spec = [{{:_, :_, {:"$1", :_}}, [], [:"$1"]}]
+    :erpc.call(node, :ets, :select, [:"keys_#{TestReg}", spec])
   end
 
   defp timestamp_for(node, pid) do

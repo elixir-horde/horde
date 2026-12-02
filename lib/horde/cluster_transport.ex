@@ -17,6 +17,11 @@ defmodule Horde.ClusterTransport do
   @doc "Returns true if the given pid is alive on its node."
   @callback process_alive?(pid()) :: boolean()
 
+  @doc "Returns the liveness state of the given pid."
+  @callback process_status(pid()) :: :alive | :dead | :unknown
+
   @doc "Call a function on a remote node."
   @callback call(node(), module(), atom(), [term()], timeout()) :: term()
+
+  @optional_callbacks process_status: 1
 end
