@@ -355,6 +355,12 @@ defmodule RegistryTest do
   end
 
   describe "register via callbacks" do
+    defmodule ViaStatem do
+      def callback_mode, do: :handle_event_function
+      def init(_), do: {:ok, :ready, %{}}
+      def handle_event(_, _, _, data), do: {:keep_state, data}
+    end
+
     test "register a name the 'via' way" do
       horde = start_registry()
 
@@ -363,6 +369,23 @@ defmodule RegistryTest do
       Process.sleep(10)
       assert 0 = Agent.get(name, & &1)
       assert [{apid, nil}] == Horde.Registry.lookup(horde, "precious")
+    end
+
+    test "gen_statem via name is registered before start returns" do
+      horde = start_registry()
+
+      assert [{:ok, _}, {:ok, _}, {:ok, _}, {:ok, _}, {:ok, _}] =
+               Enum.map(1..5, fn key ->
+                 Task.async(fn ->
+                   :gen_statem.start_link(
+                     {:via, Horde.Registry, {horde, key}},
+                     ViaStatem,
+                     [],
+                     []
+                   )
+                 end)
+               end)
+               |> Task.await_many()
     end
   end
 
@@ -943,6 +966,57 @@ defmodule RegistryTest do
       assert [{^holder, :value}] = Horde.Registry.lookup(horde, "key")
       assert Process.alive?(holder)
       Process.exit(holder, :kill)
+    end
+
+    test "removing a member keeps a key registered again since the member held it" do
+      reg1 = Horde.Registry.ClusterM
+      reg2 = Horde.Registry.ClusterN
+
+      {:ok, _} =
+        Horde.Registry.start_link(
+          name: reg1,
+          keys: :unique,
+          members: [reg1, reg2],
+          delta_crdt_options: [sync_interval: 20]
+        )
+
+      {:ok, _} =
+        Horde.Registry.start_link(
+          name: reg2,
+          keys: :unique,
+          delta_crdt_options: [sync_interval: 20]
+        )
+
+      %{pid: old_pid} =
+        Task.async(fn ->
+          Horde.Registry.register(reg2, "key", nil)
+          Process.sleep(1_000)
+        end)
+
+      Process.sleep(200)
+      assert [{^old_pid, nil}] = Horde.Registry.lookup(reg1, "key")
+
+      new_pid = spawn(fn -> Process.sleep(:infinity) end)
+
+      # The member is removed and the key is registered again before reg1 has
+      # applied either change to its table, so the removal is applied first,
+      # against a table that still lists the key under the removed member. This
+      # is the order a node departure produces when a supervisor restarts the
+      # departed node's processes on a survivor.
+      :sys.suspend(reg1)
+      DeltaCrdt.drop(:"#{reg1}.Crdt", [{:member, {reg2, node()}}], :infinity)
+
+      DeltaCrdt.put(
+        :"#{reg1}.Crdt",
+        {:key, "key"},
+        {{reg1, node()}, new_pid, nil},
+        :infinity
+      )
+
+      :sys.resume(reg1)
+      Process.sleep(200)
+
+      assert [{^new_pid, nil}] = Horde.Registry.lookup(reg1, "key")
     end
   end
 
