@@ -531,13 +531,14 @@ defmodule Horde.Registry do
     end
   end
 
-  defp normalize_process_status(true), do: :alive
-  defp normalize_process_status(false), do: :dead
-  defp normalize_process_status(:alive), do: :alive
-  defp normalize_process_status(:dead), do: :dead
-  defp normalize_process_status(:unknown), do: {:unknown, :unknown}
-  defp normalize_process_status({:unknown, reason}), do: {:unknown, reason}
-  defp normalize_process_status(other), do: {:unknown, {:invalid_status, other}}
+  @doc false
+  def normalize_process_status(true), do: :alive
+  def normalize_process_status(false), do: :dead
+  def normalize_process_status(:alive), do: :alive
+  def normalize_process_status(:dead), do: :dead
+  def normalize_process_status(:unknown), do: {:unknown, :unknown}
+  def normalize_process_status({:unknown, reason}), do: {:unknown, reason}
+  def normalize_process_status(other), do: {:unknown, {:invalid_status, other}}
 
   defp raise_lookup_error(registry, key, reason) do
     raise LookupError, registry: registry, key: key, reason: reason
