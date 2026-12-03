@@ -2,6 +2,26 @@ defmodule RegistryTest do
   use ExUnit.Case
   doctest Horde.Registry
 
+  defmodule TestTransport do
+    @behaviour Horde.ClusterTransport
+
+    @impl true
+    def members, do: []
+
+    @impl true
+    def process_status(pid) do
+      :persistent_term.get({__MODULE__, pid}, :alive)
+    end
+
+    @impl true
+    def process_alive?(pid), do: process_status(pid) == :alive
+
+    @impl true
+    def call(_node, _module, _function, _args, _timeout), do: raise("not implemented")
+
+    def put_status(pid, status), do: :persistent_term.put({__MODULE__, pid}, status)
+  end
+
   def processes(registry) when is_atom(registry) do
     :ets.match(:"keys_#{registry}", :"$1") |> Map.new(fn [{k, _m, v}] -> {k, v} end)
   end
@@ -404,6 +424,25 @@ defmodule RegistryTest do
       assert %{} == processes(horde)
       Process.sleep(200)
       assert %{} == processes(horde2)
+    end
+
+    test "can be unregistered by a process other than the holder" do
+      horde = start_registry()
+
+      holder =
+        spawn(fn ->
+          Horde.Registry.register(horde, :shared_key, :value)
+          Process.sleep(:infinity)
+        end)
+
+      assert [{^holder, :value}] = await_lookup(horde, :shared_key, [{holder, :value}])
+
+      # unregister from the test process, which does not hold the name
+      Horde.Registry.unregister(horde, :shared_key)
+
+      assert [] = await_lookup(horde, :shared_key, [])
+      assert Process.alive?(holder)
+      Process.exit(holder, :kill)
     end
   end
 
@@ -860,6 +899,95 @@ defmodule RegistryTest do
       assert [] = Horde.Registry.lookup(reg2, "key")
     end
 
+    test "a key registered by a removed member is restored when the member rejoins" do
+      reg1 = start_registry()
+      reg2 = start_registry()
+      self = self()
+
+      Horde.Cluster.set_members(reg1, [reg1, reg2])
+      Horde.Cluster.set_members(reg2, [reg1, reg2])
+      Process.sleep(200)
+
+      {:ok, _} = Horde.Registry.register(reg1, "key", :value)
+      Process.sleep(200)
+      assert [{^self, :value}] = Horde.Registry.lookup(reg2, "key")
+      assert [{^self, :value}] = Horde.Registry.lookup(reg1, "key")
+
+      Horde.Cluster.set_members(reg2, [reg2])
+      Process.sleep(200)
+      assert [] = Horde.Registry.lookup(reg2, "key")
+
+      Horde.Cluster.set_members(reg1, [reg1, reg2])
+      Horde.Cluster.set_members(reg2, [reg1, reg2])
+      Process.sleep(200)
+
+      assert [{^self, :value}] = Horde.Registry.lookup(reg2, "key")
+    end
+
+    test "a name is taken over by a new registry when the original member is gone" do
+      reg_a = start_registry()
+      reg_b = start_registry()
+
+      Horde.Cluster.set_members(reg_a, [reg_a, reg_b])
+      Horde.Cluster.set_members(reg_b, [reg_a, reg_b])
+      Process.sleep(100)
+
+      p1 = start_registered_process(reg_a, "key", :value)
+      Process.sleep(100)
+      assert [{^p1, :value}] = Horde.Registry.lookup(reg_b, "key")
+
+      # A is evicted by its peer; its registration is hidden but the process lives
+      Horde.Cluster.set_members(reg_b, [reg_b])
+      Process.sleep(100)
+      assert [] = Horde.Registry.lookup(reg_b, "key")
+      assert Process.alive?(p1)
+
+      # C registers the same name, then joins the cluster
+      reg_c = start_registry()
+      p2 = start_registered_process(reg_c, "key", :value)
+      Process.sleep(100)
+      assert [{^p2, :value}] = Horde.Registry.lookup(reg_c, "key")
+
+      Horde.Cluster.set_members(reg_b, [reg_b, reg_c])
+      Horde.Cluster.set_members(reg_c, [reg_b, reg_c])
+      Process.sleep(200)
+
+      # the conflict is resolved: the cluster agrees on C's entry, p1 is gone
+      assert [{^p2, :value}] = Horde.Registry.lookup(reg_b, "key")
+      refute Process.alive?(p1)
+      assert Process.alive?(p2)
+
+      # A rejoins; all registries agree on a single valid entry
+      Horde.Cluster.set_members(reg_a, [reg_a, reg_b, reg_c])
+      Horde.Cluster.set_members(reg_b, [reg_a, reg_b, reg_c])
+      Horde.Cluster.set_members(reg_c, [reg_a, reg_b, reg_c])
+      Process.sleep(300)
+
+      assert %{"key" => {^p2, :value}} = processes(reg_a)
+      assert %{"key" => {^p2, :value}} = processes(reg_b)
+      assert %{"key" => {^p2, :value}} = processes(reg_c)
+      refute Process.alive?(p1)
+      assert Process.alive?(p2)
+    end
+
+    test "a live holder survives a stale remove update" do
+      horde = start_registry()
+
+      holder = start_registered_process(horde, "key", :value)
+      Process.sleep(100)
+      assert [{^holder, :value}] = Horde.Registry.lookup(horde, "key")
+
+      # simulate a stale remove arriving from the CRDT layer while the
+      # holder lives (retransmitted delete, GC purge side effect, netsplit
+      # artifact): the entry must be defended, not deleted
+      send(horde, {:crdt_update, [{:remove, {:key, "key"}}]})
+      Process.sleep(200)
+
+      assert [{^holder, :value}] = Horde.Registry.lookup(horde, "key")
+      assert Process.alive?(holder)
+      Process.exit(holder, :kill)
+    end
+
     test "removing a member keeps a key registered again since the member held it" do
       reg1 = Horde.Registry.ClusterM
       reg2 = Horde.Registry.ClusterN
@@ -879,11 +1007,7 @@ defmodule RegistryTest do
           delta_crdt_options: [sync_interval: 20]
         )
 
-      %{pid: old_pid} =
-        Task.async(fn ->
-          Horde.Registry.register(reg2, "key", nil)
-          Process.sleep(1_000)
-        end)
+      old_pid = start_registered_process(reg2, "key", nil)
 
       Process.sleep(200)
       assert [{^old_pid, nil}] = Horde.Registry.lookup(reg1, "key")
@@ -927,6 +1051,79 @@ defmodule RegistryTest do
       Task.await(task)
       assert_receive {:register, ^reg, :task, ^task_pid, :task_value}, 200
       assert_receive {:unregister, ^reg, :task, ^task_pid}, 200
+    end
+
+    test "an unavailable incumbent does not block a live registration" do
+      registry = start_registry(keys: :unique, transport: TestTransport)
+      existing_pid = start_registered_process(registry, "key", :old)
+      incoming_pid = start_registered_process(registry, "other", :new)
+      this_node = node()
+
+      TestTransport.put_status(existing_pid, :unknown)
+      TestTransport.put_status(incoming_pid, :alive)
+
+      send(
+        registry,
+        {:crdt_update, [{:add, {:key, "key"}, {{registry, this_node}, incoming_pid, :new}}]}
+      )
+
+      assert [{^incoming_pid, :new}] =
+               await_lookup(registry, "key", [{incoming_pid, :new}])
+
+      assert {{^registry, ^this_node}, ^incoming_pid, :new} =
+               DeltaCrdt.get(:"#{registry}.Crdt", {:key, "key"})
+
+      Process.exit(existing_pid, :kill)
+      Process.exit(incoming_pid, :kill)
+    end
+
+    test "an unavailable incoming process does not replace a live incumbent" do
+      registry = start_registry(keys: :unique, transport: TestTransport)
+      existing_pid = start_registered_process(registry, "key", :old)
+      incoming_pid = start_registered_process(registry, "other", :new)
+      this_node = node()
+
+      TestTransport.put_status(existing_pid, :alive)
+      TestTransport.put_status(incoming_pid, :unknown)
+
+      send(
+        registry,
+        {:crdt_update, [{:add, {:key, "key"}, {{registry, this_node}, incoming_pid, :new}}]}
+      )
+
+      assert [{^existing_pid, :old}] =
+               await_lookup(registry, "key", [{existing_pid, :old}])
+
+      assert {{^registry, ^this_node}, ^existing_pid, :old} =
+               DeltaCrdt.get(:"#{registry}.Crdt", {:key, "key"})
+
+      Process.exit(existing_pid, :kill)
+      Process.exit(incoming_pid, :kill)
+    end
+
+    test "query and dispatch APIs hide unavailable registrations" do
+      registry = start_registry(keys: :unique, transport: TestTransport)
+      pid = start_registered_process(registry, "key", :value)
+      parent = self()
+
+      TestTransport.put_status(pid, :unknown)
+
+      assert [] = Horde.Registry.lookup(registry, "key")
+      assert 0 = Horde.Registry.count(registry)
+      assert [] = Horde.Registry.keys(registry, pid)
+      assert [] = Horde.Registry.match(registry, "key", :_)
+      assert 0 = Horde.Registry.count_match(registry, "key", :_)
+      assert [] = Horde.Registry.select(registry, [{{"key", :"$1", :"$2"}, [], [:"$$"]}])
+
+      assert :ok =
+               Horde.Registry.dispatch(
+                 registry,
+                 "key",
+                 fn _entries -> send(parent, :dispatched) end
+               )
+
+      refute_receive :dispatched
+      Process.exit(pid, :kill)
     end
 
     test "receives :register and :unregister from another node" do
@@ -1005,6 +1202,34 @@ defmodule RegistryTest do
 
     assert_receive {:ok, owner}
     {owner, task}
+  end
+
+  defp start_registered_process(registry, key, value) do
+    parent = self()
+
+    pid =
+      spawn(fn ->
+        Horde.Registry.register(registry, key, value)
+        send(parent, {:registered, self()})
+        Process.sleep(:infinity)
+      end)
+
+    assert_receive {:registered, ^pid}
+    pid
+  end
+
+  defp await_lookup(registry, key, expected, attempts \\ 100)
+  defp await_lookup(_registry, _key, _expected, 0), do: :timeout
+
+  defp await_lookup(registry, key, expected, attempts) do
+    case Horde.Registry.lookup(registry, key) do
+      ^expected ->
+        expected
+
+      _ ->
+        Process.sleep(50)
+        await_lookup(registry, key, expected, attempts - 1)
+    end
   end
 
   defp start_registry(opts \\ [keys: :unique]) do

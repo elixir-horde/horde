@@ -16,7 +16,8 @@ defmodule Horde.RegistryImpl do
             pids_ets_table: atom() | nil,
             keys_ets_table: atom() | nil,
             members_ets_table: atom() | nil,
-            listeners: [atom()]
+            listeners: [atom()],
+            transport: module()
           }
 
     defstruct name: nil,
@@ -26,7 +27,8 @@ defmodule Horde.RegistryImpl do
               pids_ets_table: nil,
               keys_ets_table: nil,
               members_ets_table: nil,
-              listeners: []
+              listeners: [],
+              transport: Horde.ClusterTransport.Erlang
   end
 
   @spec child_spec(options :: list()) :: Supervisor.child_spec()
@@ -91,7 +93,8 @@ defmodule Horde.RegistryImpl do
       pids_ets_table: pids_name,
       keys_ets_table: keys_name,
       members_ets_table: members_name,
-      listeners: listeners
+      listeners: listeners,
+      transport: Keyword.get(opts, :transport, Horde.ClusterTransport.Erlang)
     }
 
     state =
@@ -196,18 +199,6 @@ defmodule Horde.RegistryImpl do
   defp process_diff(state, {:remove, {:member, member}}) do
     :ets.match_delete(state.members_ets_table, {member, 1})
 
-    removed_keys = :ets.match(state.keys_ets_table, {:"$1", member, {:"$2", :_}})
-
-    DeltaCrdt.drop(
-      crdt_name(state.name),
-      keys_still_held_by(state, member, removed_keys),
-      :infinity
-    )
-
-    Enum.each(removed_keys, fn [key, pid] ->
-      unregister_local(state, key, pid)
-    end)
-
     new_members = MapSet.delete(state.members, member)
     new_nodes = Enum.map(new_members, fn {_name, node} -> node end) |> MapSet.new()
 
@@ -221,31 +212,61 @@ defmodule Horde.RegistryImpl do
   end
 
   defp process_diff(state, {:add, {:key, key}, {member, pid, value}}) do
-    link_local_pid(pid)
+    case :ets.lookup(state.keys_ets_table, key) do
+      [{^key, other_member, {other_pid, other_value}}] when other_pid != pid ->
+        case resolve_key_conflict(
+               state,
+               key,
+               member,
+               pid,
+               value,
+               other_member,
+               other_pid,
+               other_value
+             ) do
+          :inserted ->
+            link_local_pid(pid)
 
-    add_key_to_pids_table(state, pid, key)
+            for listener <- state.listeners do
+              send(listener, {:register, state.name, key, pid, value})
+            end
 
-    with [{^key, _member, {other_pid, other_value}}] when other_pid != pid <-
-           :ets.lookup(state.keys_ets_table, key) do
-      # There was a conflict in the name registry, send the  losing PID
-      # an exit signal indicating it has lost the name registration.
+          :dropped ->
+            :ok
+        end
 
-      unregister_local(state, key, other_pid)
+      _ ->
+        link_local_pid(pid)
+        insert_key(state, key, member, pid, value)
 
-      Process.exit(other_pid, {:name_conflict, {key, other_value}, state.name, pid})
-    end
-
-    :ets.insert(state.keys_ets_table, {key, member, {pid, value}})
-
-    for listener <- state.listeners do
-      send(listener, {:register, state.name, key, pid, value})
+        for listener <- state.listeners do
+          send(listener, {:register, state.name, key, pid, value})
+        end
     end
 
     state
   end
 
   defp process_diff(state, {:remove, {:key, key}}) do
-    unregister_local(state, key)
+    with [{^key, member, {pid, value}}] <- :ets.lookup(state.keys_ets_table, key),
+         true <- node(pid) == node(),
+         true <- member == fully_qualified_name(state.name),
+         true <- Process.alive?(pid) do
+      # I am the holder registry and live holder but CRDT says empty
+      # (e.g. a peer's cleanup drop wiped my dots as a side effect). Defend
+      # by re-putting. Voluntary unregister/exit already cleared local ETS
+      # synchronously, so they fall through to delete. Replicas (different
+      # member) always delete, even if pid happens to be local-alive in
+      # same-VM multi-registry tests.
+      DeltaCrdt.put(
+        crdt_name(state.name),
+        {:key, key},
+        {member, pid, value},
+        :infinity
+      )
+    else
+      _ -> unregister_local(state, key)
+    end
 
     state
   end
@@ -255,21 +276,59 @@ defmodule Horde.RegistryImpl do
     state
   end
 
-  # The keys table can lag the CRDT. A key the removed member held may already
-  # have been registered again by another member, in a diff this process has not
-  # applied yet. Dropping that key would delete the new registration, so only
-  # the keys the CRDT still attributes to the removed member are dropped.
-  defp keys_still_held_by(_state, _member, []), do: []
+  # A global CRDT cleanup is only safe when a confirmed live process can
+  # immediately re-publish the registration. Unavailable remote nodes remain
+  # unknown and must never be treated as dead.
+  defp resolve_key_conflict(
+         state,
+         key,
+         member,
+         pid,
+         value,
+         other_member,
+         other_pid,
+         other_value
+       ) do
+    case {process_status(state, pid), process_status(state, other_pid)} do
+      {:alive, :alive} ->
+        unregister_local(state, key, other_pid)
+        Process.exit(other_pid, {:name_conflict, {key, other_value}, state.name, pid})
+        insert_key(state, key, member, pid, value)
+        :inserted
 
-  defp keys_still_held_by(state, member, removed_keys) do
-    crdt_keys = Enum.map(removed_keys, fn [key, _pid] -> {:key, key} end)
+      {:alive, :dead} ->
+        unregister_local(state, key, other_pid)
+        insert_key(state, key, member, pid, value)
+        republish_live_entry(state, key, member, pid, value)
+        :inserted
 
-    crdt_name(state.name)
-    |> DeltaCrdt.take(crdt_keys, :infinity)
-    |> Enum.flat_map(fn
-      {crdt_key, {^member, _pid, _value}} -> [crdt_key]
-      _registered_elsewhere -> []
-    end)
+      {:alive, :unknown} ->
+        unregister_local(state, key, other_pid)
+        insert_key(state, key, member, pid, value)
+        republish_live_entry(state, key, member, pid, value)
+        :inserted
+
+      {:dead, :alive} ->
+        republish_live_entry(state, key, other_member, other_pid, other_value)
+        :dropped
+
+      {:unknown, :alive} ->
+        republish_live_entry(state, key, other_member, other_pid, other_value)
+        :dropped
+
+      {_incoming_status, _existing_status} ->
+        :dropped
+    end
+  end
+
+  defp republish_live_entry(state, key, member, pid, value) do
+    DeltaCrdt.drop(crdt_name(state.name), [{:key, key}], :infinity)
+    DeltaCrdt.put(crdt_name(state.name), {:key, key}, {member, pid, value}, :infinity)
+  end
+
+  defp insert_key(state, key, member, pid, value) do
+    add_key_to_pids_table(state, pid, key)
+    :ets.insert(state.keys_ets_table, {key, member, {pid, value}})
   end
 
   defp add_key_to_pids_table(state, pid, key) do
@@ -303,6 +362,14 @@ defmodule Horde.RegistryImpl do
   end
 
   defp link_local_pid(_pid), do: nil
+
+  defp process_status(state, pid) do
+    if function_exported?(state.transport, :process_status, 1) do
+      state.transport.process_status(pid)
+    else
+      if state.transport.process_alive?(pid), do: :alive, else: :unknown
+    end
+  end
 
   def handle_call({:set_members, members}, _from, state) do
     new_members = MapSet.new(member_names(members))
@@ -359,10 +426,10 @@ defmodule Horde.RegistryImpl do
     {:reply, :ok, state}
   end
 
-  def handle_call({:unregister, key, pid}, _from, state) do
+  def handle_call({:unregister, key, _pid}, _from, state) do
     DeltaCrdt.delete(crdt_name(state.name), {:key, key}, :infinity)
 
-    unregister_local(state, key, pid)
+    unregister_local(state, key)
 
     {:reply, :ok, state}
   end

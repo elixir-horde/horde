@@ -174,7 +174,8 @@ defmodule Horde.Registry do
              listeners: flags.listeners,
              meta: [{:transport, flags.transport} | flags.meta || []],
              keys: flags.keys,
-             members: members(flags.members, name)
+             members: members(flags.members, name),
+             transport: flags.transport
            ]}
         ]
         |> maybe_add_node_manager(flags.members, name)
@@ -285,7 +286,10 @@ defmodule Horde.Registry do
   @spec count(registry :: Registry.registry()) :: non_neg_integer() | :undefined
   @doc "See `Registry.count/1`."
   def count(registry) when is_atom(registry) do
-    :ets.info(keys_ets_table(registry), :size)
+    case :ets.info(keys_ets_table(registry), :size) do
+      :undefined -> :undefined
+      _size -> registry |> live_entries() |> length()
+    end
   end
 
   @doc "See `Registry.match/4`."
@@ -294,7 +298,9 @@ defmodule Horde.Registry do
     underscore_guard = {:"=:=", {:element, 1, :"$_"}, {:const, key}}
     spec = [{{:_, :_, {:_, pattern}}, [underscore_guard | guards], [{:element, 3, :"$_"}]}]
 
-    :ets.select(keys_ets_table(registry), spec)
+    registry
+    |> live_entries()
+    |> run_match_spec(spec)
   end
 
   @doc "See `Registry.count_match/4`."
@@ -303,7 +309,10 @@ defmodule Horde.Registry do
     underscore_guard = {:"=:=", {:element, 1, :"$_"}, {:const, key}}
     spec = [{{:_, :_, {:_, pattern}}, [underscore_guard | guards], [true]}]
 
-    :ets.select_count(keys_ets_table(registry), spec)
+    registry
+    |> live_entries()
+    |> run_match_spec(spec)
+    |> length()
   end
 
   @doc "See `Registry.unregister_match/4`."
@@ -313,7 +322,8 @@ defmodule Horde.Registry do
     underscore_guard = {:"=:=", {:element, 1, :"$_"}, {:const, key}}
     spec = [{{:_, :_, {pid, pattern}}, [underscore_guard | guards], [:"$_"]}]
 
-    :ets.select(keys_ets_table(registry), spec)
+    live_entries(registry)
+    |> run_match_spec(spec)
     |> Enum.each(fn {key, _member, {pid, _val}} ->
       GenServer.call(registry, {:unregister, key, pid})
     end)
@@ -326,17 +336,17 @@ defmodule Horde.Registry do
   def keys(registry, pid) when is_atom(registry) do
     case :ets.lookup(pids_ets_table(registry), pid) do
       [] -> []
-      [{_pid, matches}] -> matches
+      [{_pid, matches}] -> Enum.filter(matches, &registered_by?(registry, &1, pid))
     end
   end
 
   @doc "See `Registry.dispatch/4`."
   def dispatch(registry, key, mfa_or_fun, _opts \\ []) when is_atom(registry) do
-    case :ets.lookup(keys_ets_table(registry), key) do
+    case lookup(registry, key) do
       [] ->
         :ok
 
-      [{_key, _member, pid_value}] ->
+      [pid_value] ->
         do_dispatch(mfa_or_fun, [pid_value])
         :ok
     end
@@ -372,7 +382,9 @@ defmodule Horde.Registry do
         end
       end
 
-    :ets.select(keys_ets_table(registry), spec)
+    registry
+    |> live_entries()
+    |> run_match_spec(spec)
   end
 
   ### Via callbacks
@@ -432,6 +444,34 @@ defmodule Horde.Registry do
       [] -> false
       _ -> true
     end
+  end
+
+  defp registered_by?(registry, key, pid) do
+    case lookup(registry, key) do
+      [{^pid, _value}] -> true
+      _ -> false
+    end
+  end
+
+  defp live_entries(registry) do
+    transport = transport(registry)
+
+    :ets.foldl(
+      fn entry = {_key, member, {pid, _value}}, entries ->
+        if member_in_cluster?(registry, member) and transport.process_alive?(pid) do
+          [entry | entries]
+        else
+          entries
+        end
+      end,
+      [],
+      keys_ets_table(registry)
+    )
+  end
+
+  defp run_match_spec(entries, spec) do
+    compiled_spec = :ets.match_spec_compile(spec)
+    :ets.match_spec_run(entries, compiled_spec)
   end
 
   defp delta_crdt_options(options) do

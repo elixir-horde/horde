@@ -7,17 +7,26 @@ defmodule Horde.ClusterTransport.Erlang do
   def members(), do: Node.list()
 
   @impl true
-  def process_alive?(pid) when node(pid) == node(), do: Process.alive?(pid)
+  def process_status(pid) when node(pid) == node() do
+    if Process.alive?(pid), do: :alive, else: :dead
+  end
 
-  def process_alive?(pid) do
+  def process_status(pid) do
     n = node(pid)
 
-    Node.list() |> Enum.member?(n) &&
-      :erpc.call(n, Process, :alive?, [pid])
+    if n in Node.list() do
+      if :erpc.call(n, Process, :alive?, [pid]), do: :alive, else: :dead
+    else
+      :unknown
+    end
   catch
-    :error, {:erpc, :noconnection} -> false
-    type, reason -> :erlang.raise(type, reason, __STACKTRACE__)
+    :error, {:erpc, _reason} -> :unknown
+    :exit, {:nodedown, _node} -> :unknown
+    :exit, {:noproc, _} -> :unknown
   end
+
+  @impl true
+  def process_alive?(pid), do: process_status(pid) == :alive
 
   @impl true
   def call(node, mod, fun, args, timeout) do
