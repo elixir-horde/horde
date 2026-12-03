@@ -1188,29 +1188,18 @@ defmodule RegistryTest do
       reg = start_registry(listeners: [:test_process], keys: :unique)
       reg2 = start_registry(keys: :unique)
 
-      t1 =
-        Task.async(fn ->
-          Horde.Registry.register(reg, :task, :task_value)
-          Process.sleep(1000)
-        end)
-
-      Process.sleep(100)
-
-      t2 =
-        Task.async(fn ->
-          Horde.Registry.register(reg2, :task, :task_value)
-          Process.sleep(1000)
-        end)
-
-      %{pid: t1_pid} = t1
+      t1_pid = start_registered_process(reg, :task, :task_value)
+      t1_ref = Process.monitor(t1_pid)
+      t2_pid = start_registered_process(reg2, :task, :task_value)
 
       assert_receive {:register, ^reg, :task, ^t1_pid, :task_value}, 200
 
       Horde.Cluster.set_members(reg, [reg, reg2])
 
-      %{pid: t2_pid} = t2
       assert_receive {:unregister, ^reg, :task, ^t1_pid}, 200
       assert_receive {:register, ^reg, :task, ^t2_pid, :task_value}, 200
+      assert_receive {:DOWN, ^t1_ref, :process, ^t1_pid, {:name_conflict, _, _, _}}, 200
+      assert Process.alive?(t2_pid)
     end
   end
 
