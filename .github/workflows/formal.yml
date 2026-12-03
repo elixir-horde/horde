@@ -1,0 +1,29 @@
+name: Formal verification
+
+on: [push, pull_request]
+
+jobs:
+  laws:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      HORDE_FORMAL: "1"
+      MIX_ENV: test
+      ELIXIR_ERL_OPTIONS: -kernel prevent_overlapping_partitions false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: erlef/setup-beam@v1
+        with:
+          elixir-version: "1.18.6"
+          otp-version: "28"
+      - run: mix deps.get
+      - uses: leanprover/lean-action@v1
+        with:
+          lake-package-directory: deps/lynx/Lean
+          auto-config: "false"
+          build: "false"
+          test: "false"
+          lint: "false"
+          use-mathlib-cache: "false"
+          use-github-cache: "false"
+      - run: mix test proofs --only laws

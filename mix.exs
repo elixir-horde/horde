@@ -40,7 +40,15 @@ defmodule Horde.MixProject do
       {:schism, "~> 1.0.1", only: :test},
       {:dialyxir, "~> 1.4.3", only: [:dev, :test], runtime: false},
       {:test_app, path: "test_app", only: [:test]}
-    ]
+    ] ++ formal_deps()
+  end
+
+  defp formal_deps do
+    if System.get_env("HORDE_FORMAL") == "1" do
+      [{:lynx, "~> 0.2.0", only: :test, runtime: false}]
+    else
+      []
+    end
   end
 
   defp package do

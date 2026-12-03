@@ -116,3 +116,27 @@ An opinionated but configurable means of quickly creating GenServer modules that
 # Contributing
 
 Contributions are welcome! Feel free to open an issue if you'd like to discuss a problem or a possible solution. Pull requests are much appreciated.
+
+## Formal verification
+
+This is an experimental proof of concept for exploring formal verification
+with Lynx and Lean. It is not intended for inclusion in production code.
+
+The optional [Lynx](https://lynx.hexdocs.pm/) laws are checked by Lean in a
+separate workflow. They require Elixir 1.18.6, OTP 28, and Elan with `lake`
+on the PATH. The Lean version is specified in `lean-toolchain`.
+
+```sh
+HORDE_FORMAL=1 MIX_ENV=test mix deps.get
+HORDE_FORMAL=1 MIX_ENV=test mix test proofs --only laws
+```
+
+The flag includes Lynx only for this opt-in run, so ordinary tests do not
+require Lean. The current laws check liveness status normalization, rejection
+of child placement when membership is empty, and preservation of names and
+options in registry and supervisor child specifications when `:name` is the
+first option. They also check how the dynamic supervisor detects membership
+changes in update batches. They do not prove registry visibility, CRDT delivery,
+process handoff, general distribution, or the behavior of a distributed
+cluster. In particular, Lynx does not model distributed nodes; the existing
+integration tests remain necessary.
