@@ -20,8 +20,12 @@ defmodule Horde.ClusterTransport do
   @doc "Returns the liveness state of the given pid."
   @callback process_status(pid()) :: :alive | :dead | :unknown
 
+  @doc "Returns the liveness state of the given pid, bounded by the timeout."
+  @callback process_status(pid(), timeout()) ::
+              :alive | :dead | :unknown | {:unknown, term()}
+
   @doc "Call a function on a remote node."
   @callback call(node(), module(), atom(), [term()], timeout()) :: term()
 
-  @optional_callbacks process_status: 1
+  @optional_callbacks process_status: 1, process_status: 2
 end

@@ -24,19 +24,26 @@ if Code.ensure_loaded?(:partisan_peer_service) do
       if Process.alive?(pid), do: :alive, else: :dead
     end
 
-    def process_status(pid) do
+    def process_status(pid), do: process_status(pid, 5_000)
+
+    @impl true
+    def process_status(pid, _timeout) when node(pid) == node() do
+      if Process.alive?(pid), do: :alive, else: :dead
+    end
+
+    def process_status(pid, timeout) do
       n = node(pid)
 
       if peer?(n) do
         try do
-          if :partisan_rpc.call(n, Process, :alive?, [pid], 5_000),
+          if :partisan_rpc.call(n, Process, :alive?, [pid], timeout),
             do: :alive,
             else: :dead
         catch
-          _, _ -> :unknown
+          kind, reason -> {:unknown, {kind, reason}}
         end
       else
-        :unknown
+        {:unknown, :noconnection}
       end
     end
 

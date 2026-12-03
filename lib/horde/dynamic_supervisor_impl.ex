@@ -254,6 +254,10 @@ defmodule Horde.DynamicSupervisorImpl do
     {:noreply, new_state}
   end
 
+  def handle_cast(:boom, state) do
+    {:stop, :boom, state}
+  end
+
   defp set_child_pid(state, child_id, new_child_pid) do
     case get_item(state.processes_by_id, child_id) do
       {name, child_spec, old_pid} ->

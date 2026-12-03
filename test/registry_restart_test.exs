@@ -15,7 +15,11 @@ defmodule RegistryRestartTest do
     # the owner is gone for good: the name is hidden on the survivor,
     # but the raw entry is retained
     LocalCluster.stop_nodes([owner])
-    assert [] = await_lookup(survivor, [])
+
+    assert_raise ErlangError, ~r/LookupError/, fn ->
+      :erpc.call(survivor, Horde.Registry, :lookup, [TestReg, :key])
+    end
+
     assert [^pid_old] = select_pids(survivor)
 
     # in the meantime a fresh node registers the same name on its own
@@ -48,7 +52,11 @@ defmodule RegistryRestartTest do
     ts_old = timestamp_for(survivor, pid_old)
 
     LocalCluster.stop_nodes([owner])
-    assert [] = await_lookup(survivor, [])
+
+    assert_raise ErlangError, ~r/LookupError/, fn ->
+      :erpc.call(survivor, Horde.Registry, :lookup, [TestReg, :key])
+    end
+
     assert [^pid_old] = select_pids(survivor)
 
     [fresh] = start_nodes(1)
