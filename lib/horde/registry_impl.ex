@@ -17,7 +17,8 @@ defmodule Horde.RegistryImpl do
             keys_ets_table: atom() | nil,
             members_ets_table: atom() | nil,
             listeners: [atom()],
-            transport: module()
+            transport: module(),
+            lookup_timeout: pos_integer()
           }
 
     defstruct name: nil,
@@ -28,7 +29,8 @@ defmodule Horde.RegistryImpl do
               keys_ets_table: nil,
               members_ets_table: nil,
               listeners: [],
-              transport: Horde.ClusterTransport.Erlang
+              transport: Horde.ClusterTransport.Erlang,
+              lookup_timeout: 5_000
   end
 
   @spec child_spec(options :: list()) :: Supervisor.child_spec()
@@ -94,7 +96,8 @@ defmodule Horde.RegistryImpl do
       keys_ets_table: keys_name,
       members_ets_table: members_name,
       listeners: listeners,
-      transport: Keyword.get(opts, :transport, Horde.ClusterTransport.Erlang)
+      transport: Keyword.get(opts, :transport, Horde.ClusterTransport.Erlang),
+      lookup_timeout: Keyword.get(opts, :lookup_timeout, 5_000)
     }
 
     state =
@@ -302,7 +305,7 @@ defmodule Horde.RegistryImpl do
         republish_live_entry(state, key, member, pid, value)
         :inserted
 
-      {:alive, :unknown} ->
+      {:alive, {:unknown, _reason}} ->
         unregister_local(state, key, other_pid)
         insert_key(state, key, member, pid, value)
         republish_live_entry(state, key, member, pid, value)
@@ -312,7 +315,7 @@ defmodule Horde.RegistryImpl do
         republish_live_entry(state, key, other_member, other_pid, other_value)
         :dropped
 
-      {:unknown, :alive} ->
+      {{:unknown, _reason}, :alive} ->
         republish_live_entry(state, key, other_member, other_pid, other_value)
         :dropped
 
@@ -364,11 +367,7 @@ defmodule Horde.RegistryImpl do
   defp link_local_pid(_pid), do: nil
 
   defp process_status(state, pid) do
-    if function_exported?(state.transport, :process_status, 1) do
-      state.transport.process_status(pid)
-    else
-      if state.transport.process_alive?(pid), do: :alive, else: :unknown
-    end
+    Horde.Registry.process_status(state.transport, pid, state.lookup_timeout)
   end
 
   def handle_call({:set_members, members}, _from, state) do

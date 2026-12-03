@@ -42,12 +42,23 @@ defmodule Horde.Registry do
   """
   use Supervisor
 
+  defmodule LookupError do
+    @moduledoc "Raised when a registry cannot determine whether a process is alive."
+    defexception [:registry, :key, :reason]
+
+    @impl true
+    def message(%{registry: registry, key: key, reason: reason}) do
+      "could not determine whether #{inspect(key)} is registered in #{inspect(registry)}: #{inspect(reason)}"
+    end
+  end
+
   @type options :: [option()]
   @type option ::
           {:keys, :unique}
           | {:name, atom()}
           | {:delta_crdt_options, [DeltaCrdt.crdt_option()]}
           | {:members, [Horde.Cluster.member()] | :auto}
+          | {:lookup_timeout, pos_integer()}
 
   @callback init(options :: Keyword.t()) :: {:ok, options()} | :ignore
   @callback child_spec(options :: options()) :: Supervisor.child_spec()
@@ -103,7 +114,8 @@ defmodule Horde.Registry do
       :distribution_strategy,
       :members,
       :delta_crdt_options,
-      :transport
+      :transport,
+      :lookup_timeout
     ]
 
     {sup_options, start_options} = Keyword.split(options, keys)
@@ -118,6 +130,10 @@ defmodule Horde.Registry do
 
   @doc """
   Works like `Registry.init/1`.
+
+  The `:lookup_timeout` option bounds remote process liveness checks. When the
+  transport cannot determine liveness before this timeout, lookup operations
+  raise `Horde.Registry.LookupError` instead of treating the process as absent.
   """
   def init(options) when is_list(options) do
     unless keys = options[:keys] do
@@ -134,6 +150,11 @@ defmodule Horde.Registry do
     members = Keyword.get(options, :members, [])
     delta_crdt_options = Keyword.get(options, :delta_crdt_options, [])
     transport = Keyword.get(options, :transport, Horde.ClusterTransport.Erlang)
+    lookup_timeout = Keyword.get(options, :lookup_timeout, 5_000)
+
+    unless is_integer(lookup_timeout) and lookup_timeout > 0 do
+      raise ArgumentError, "expected :lookup_timeout to be a positive integer"
+    end
 
     distribution_strategy =
       Keyword.get(
@@ -149,7 +170,8 @@ defmodule Horde.Registry do
       distribution_strategy: distribution_strategy,
       members: members,
       delta_crdt_options: delta_crdt_options(delta_crdt_options),
-      transport: transport
+      transport: transport,
+      lookup_timeout: lookup_timeout
     }
 
     {:ok, flags}
@@ -158,6 +180,14 @@ defmodule Horde.Registry do
   def init({mod, init_arg, name}) do
     case mod.init(init_arg) do
       {:ok, flags} when is_map(flags) ->
+        lookup_timeout = Map.get(flags, :lookup_timeout, 5_000)
+
+        meta =
+          [
+            {:transport, flags.transport},
+            {:lookup_timeout, lookup_timeout}
+          ] ++ (flags.meta || [])
+
         [
           {DeltaCrdt,
            [
@@ -172,10 +202,11 @@ defmodule Horde.Registry do
            [
              name: name,
              listeners: flags.listeners,
-             meta: [{:transport, flags.transport} | flags.meta || []],
+             meta: meta,
              keys: flags.keys,
              members: members(flags.members, name),
-             transport: flags.transport
+             transport: flags.transport,
+             lookup_timeout: lookup_timeout
            ]}
         ]
         |> maybe_add_node_manager(flags.members, name)
@@ -248,16 +279,24 @@ defmodule Horde.Registry do
   @doc false
   def whereis(search), do: lookup(search)
 
-  @doc "See `Registry.lookup/2`."
+  @doc """
+  Looks up a key and returns its process and value.
+
+  Raises `Horde.Registry.LookupError` when the configured transport cannot
+  determine remote process liveness before `:lookup_timeout`.
+  """
   def lookup({:via, _, {registry, name}}), do: lookup(registry, name)
 
   def lookup(registry, key) when is_atom(registry) do
     transport = transport(registry)
 
     with [{^key, member, {pid, value}}] <- :ets.lookup(keys_ets_table(registry), key),
-         true <- member_in_cluster?(registry, member),
-         true <- transport.process_alive?(pid) do
-      [{pid, value}]
+         true <- member_in_cluster?(registry, member) do
+      case process_status(transport, pid, lookup_timeout(registry)) do
+        :alive -> [{pid, value}]
+        :dead -> []
+        {:unknown, reason} -> raise_lookup_error(registry, key, reason)
+      end
     else
       _ -> []
     end
@@ -439,6 +478,71 @@ defmodule Horde.Registry do
     end
   end
 
+  defp lookup_timeout(registry) do
+    case :ets.lookup(registry_ets_table(registry), :lookup_timeout) do
+      [{:lookup_timeout, timeout}] -> timeout
+      _ -> 5_000
+    end
+  end
+
+  @doc false
+  def process_status(transport, pid, timeout) do
+    if function_exported?(transport, :process_status, 2) do
+      try do
+        transport
+        |> apply(:process_status, [pid, timeout])
+        |> normalize_process_status()
+      catch
+        kind, reason -> {:unknown, {kind, reason}}
+      end
+    else
+      process_status_with_timeout(transport, pid, timeout)
+    end
+  end
+
+  defp process_status_with_timeout(transport, pid, timeout) do
+    parent = self()
+    ref = make_ref()
+
+    {process, monitor} =
+      spawn_monitor(fn ->
+        status =
+          if function_exported?(transport, :process_status, 1) do
+            transport.process_status(pid)
+          else
+            transport.process_alive?(pid)
+          end
+
+        Kernel.send(parent, {ref, status})
+      end)
+
+    receive do
+      {^ref, status} ->
+        Process.demonitor(monitor, [:flush])
+        normalize_process_status(status)
+
+      {:DOWN, ^monitor, :process, ^process, reason} ->
+        {:unknown, reason}
+    after
+      timeout ->
+        Process.exit(process, :kill)
+        Process.demonitor(monitor, [:flush])
+        {:unknown, :timeout}
+    end
+  end
+
+  defp normalize_process_status(true), do: :alive
+  defp normalize_process_status(false), do: :dead
+  defp normalize_process_status(:alive), do: :alive
+  defp normalize_process_status(:dead), do: :dead
+  defp normalize_process_status(:unknown), do: {:unknown, :unknown}
+  defp normalize_process_status({:unknown, reason}), do: {:unknown, reason}
+  defp normalize_process_status(other), do: {:unknown, {:invalid_status, other}}
+
+  defp raise_lookup_error(registry, key, reason) do
+    raise LookupError, registry: registry, key: key, reason: reason
+  end
+
   defp member_in_cluster?(registry, member) do
     case :ets.lookup(members_ets_table(registry), member) do
       [] -> false
@@ -455,11 +559,16 @@ defmodule Horde.Registry do
 
   defp live_entries(registry) do
     transport = transport(registry)
+    timeout = lookup_timeout(registry)
 
     :ets.foldl(
-      fn entry = {_key, member, {pid, _value}}, entries ->
-        if member_in_cluster?(registry, member) and transport.process_alive?(pid) do
-          [entry | entries]
+      fn entry = {key, member, {pid, _value}}, entries ->
+        if member_in_cluster?(registry, member) do
+          case process_status(transport, pid, timeout) do
+            :alive -> [entry | entries]
+            :dead -> entries
+            {:unknown, reason} -> raise_lookup_error(registry, key, reason)
+          end
         else
           entries
         end

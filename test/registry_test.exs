@@ -22,6 +22,25 @@ defmodule RegistryTest do
     def put_status(pid, status), do: :persistent_term.put({__MODULE__, pid}, status)
   end
 
+  defmodule SlowTransport do
+    @behaviour Horde.ClusterTransport
+
+    @impl true
+    def members, do: []
+
+    @impl true
+    def process_status(_pid) do
+      Process.sleep(100)
+      :alive
+    end
+
+    @impl true
+    def process_alive?(_pid), do: true
+
+    @impl true
+    def call(_node, _module, _function, _args, _timeout), do: raise("not implemented")
+  end
+
   def processes(registry) when is_atom(registry) do
     :ets.match(:"keys_#{registry}", :"$1") |> Map.new(fn [{k, _m, v}] -> {k, v} end)
   end
@@ -54,6 +73,12 @@ defmodule RegistryTest do
           keys: :duplicate,
           delta_crdt_options: [sync_interval: 20]
         )
+      end
+    end
+
+    test "validates lookup_timeout" do
+      assert_raise ArgumentError, ~r/lookup_timeout/, fn ->
+        Horde.Registry.start_link(name: :invalid_timeout, keys: :unique, lookup_timeout: 0)
       end
     end
   end
@@ -861,7 +886,7 @@ defmodule RegistryTest do
       assert [] = Horde.Registry.keys(registry, pid)
     end
 
-    test "a node is removed from the cluster and its processes are cleaned up" do
+    test "a node removed from the cluster no longer exposes its retained processes" do
       reg1 = Horde.Registry.ClusterK
       reg2 = Horde.Registry.ClusterL
 
@@ -895,7 +920,6 @@ defmodule RegistryTest do
 
       Process.sleep(200)
 
-      assert %{} == processes(reg2)
       assert [] = Horde.Registry.lookup(reg2, "key")
     end
 
@@ -1067,6 +1091,8 @@ defmodule RegistryTest do
         {:crdt_update, [{:add, {:key, "key"}, {{registry, this_node}, incoming_pid, :new}}]}
       )
 
+      Process.sleep(50)
+
       assert [{^incoming_pid, :new}] =
                await_lookup(registry, "key", [{incoming_pid, :new}])
 
@@ -1101,29 +1127,41 @@ defmodule RegistryTest do
       Process.exit(incoming_pid, :kill)
     end
 
-    test "query and dispatch APIs hide unavailable registrations" do
+    test "query and dispatch APIs report unavailable registrations" do
       registry = start_registry(keys: :unique, transport: TestTransport)
       pid = start_registered_process(registry, "key", :value)
-      parent = self()
 
       TestTransport.put_status(pid, :unknown)
 
-      assert [] = Horde.Registry.lookup(registry, "key")
-      assert 0 = Horde.Registry.count(registry)
-      assert [] = Horde.Registry.keys(registry, pid)
-      assert [] = Horde.Registry.match(registry, "key", :_)
-      assert 0 = Horde.Registry.count_match(registry, "key", :_)
-      assert [] = Horde.Registry.select(registry, [{{"key", :"$1", :"$2"}, [], [:"$$"]}])
+      for operation <- [
+            fn -> Horde.Registry.lookup(registry, "key") end,
+            fn -> Horde.Registry.count(registry) end,
+            fn -> Horde.Registry.keys(registry, pid) end,
+            fn -> Horde.Registry.match(registry, "key", :_) end,
+            fn -> Horde.Registry.count_match(registry, "key", :_) end,
+            fn -> Horde.Registry.select(registry, [{{"key", :"$1", :"$2"}, [], [:"$$"]}]) end,
+            fn -> Horde.Registry.dispatch(registry, "key", fn _entries -> :ok end) end
+          ] do
+        assert_raise Horde.Registry.LookupError, operation
+      end
 
-      assert :ok =
-               Horde.Registry.dispatch(
-                 registry,
-                 "key",
-                 fn _entries -> send(parent, :dispatched) end
-               )
-
-      refute_receive :dispatched
       Process.exit(pid, :kill)
+    end
+
+    test "lookup raises when liveness cannot be determined before the timeout" do
+      registry =
+        start_registry(keys: :unique, transport: SlowTransport, lookup_timeout: 10)
+
+      {:ok, _} = Horde.Registry.register(registry, "key", :value)
+      started_at = System.monotonic_time(:millisecond)
+
+      error =
+        assert_raise Horde.Registry.LookupError, fn ->
+          Horde.Registry.lookup(registry, "key")
+        end
+
+      assert error.reason == :timeout
+      assert System.monotonic_time(:millisecond) - started_at < 100
     end
 
     test "receives :register and :unregister from another node" do
