@@ -16,13 +16,14 @@ jobs:
         with:
           elixir-version: "1.18.6"
           otp-version: "28"
+      - run: mix deps.get
       - uses: leanprover/lean-action@v1
         with:
+          lake-package-directory: deps/lynx/Lean
           auto-config: "false"
           build: "false"
           test: "false"
           lint: "false"
           use-mathlib-cache: "false"
           use-github-cache: "false"
-      - run: mix deps.get
       - run: mix test proofs --only laws
