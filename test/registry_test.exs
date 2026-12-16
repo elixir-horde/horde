@@ -1127,6 +1127,58 @@ defmodule RegistryTest do
       Process.exit(incoming_pid, :kill)
     end
 
+    test "an unavailable incoming process replaces an unavailable incumbent so lookup recovers" do
+      registry = start_registry(keys: :unique, transport: TestTransport)
+      existing_pid = start_registered_process(registry, "key", :old)
+      incoming_pid = start_registered_process(registry, "other", :new)
+      this_node = node()
+
+      TestTransport.put_status(existing_pid, :unknown)
+      TestTransport.put_status(incoming_pid, :unknown)
+
+      DeltaCrdt.put(
+        :"#{registry}.Crdt",
+        {:key, "key"},
+        {{registry, this_node}, incoming_pid, :new},
+        :infinity
+      )
+
+      _ = :sys.get_state(registry)
+
+      TestTransport.put_status(incoming_pid, :alive)
+
+      assert [{^incoming_pid, :new}] = Horde.Registry.lookup(registry, "key")
+
+      Process.exit(existing_pid, :kill)
+      Process.exit(incoming_pid, :kill)
+    end
+
+    test "an unavailable incoming process replaces a dead incumbent so lookup recovers" do
+      registry = start_registry(keys: :unique, transport: TestTransport)
+      existing_pid = start_registered_process(registry, "key", :old)
+      incoming_pid = start_registered_process(registry, "other", :new)
+      this_node = node()
+
+      TestTransport.put_status(existing_pid, :dead)
+      TestTransport.put_status(incoming_pid, :unknown)
+
+      DeltaCrdt.put(
+        :"#{registry}.Crdt",
+        {:key, "key"},
+        {{registry, this_node}, incoming_pid, :new},
+        :infinity
+      )
+
+      _ = :sys.get_state(registry)
+
+      TestTransport.put_status(incoming_pid, :alive)
+
+      assert [{^incoming_pid, :new}] = Horde.Registry.lookup(registry, "key")
+
+      Process.exit(existing_pid, :kill)
+      Process.exit(incoming_pid, :kill)
+    end
+
     test "query and dispatch APIs report unavailable registrations" do
       registry = start_registry(keys: :unique, transport: TestTransport)
       pid = start_registered_process(registry, "key", :value)
