@@ -281,7 +281,10 @@ defmodule Horde.RegistryImpl do
 
   # A global CRDT cleanup is only safe when a confirmed live process can
   # immediately re-publish the registration. Unavailable remote nodes remain
-  # unknown and must never be treated as dead.
+  # unknown and must never be treated as dead. When neither process is confirmed
+  # alive, keep local ETS aligned with an unknown CRDT winner so lookup recovers
+  # once the holder becomes reachable, without mutating the CRDT or exiting the
+  # incumbent.
   defp resolve_key_conflict(
          state,
          key,
@@ -319,7 +322,17 @@ defmodule Horde.RegistryImpl do
         republish_live_entry(state, key, other_member, other_pid, other_value)
         :dropped
 
-      {_incoming_status, _existing_status} ->
+      {{:unknown, _reason}, :dead} ->
+        unregister_local(state, key, other_pid)
+        insert_key(state, key, member, pid, value)
+        :inserted
+
+      {{:unknown, _reason}, {:unknown, _other_reason}} ->
+        unregister_local(state, key, other_pid)
+        insert_key(state, key, member, pid, value)
+        :inserted
+
+      {:dead, _existing_status} ->
         :dropped
     end
   end
