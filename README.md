@@ -1,118 +1,223 @@
-# Horde [![Hex pm](https://img.shields.io/hexpm/v/horde.svg?style=flat)](https://hex.pm/packages/horde) [![.github/workflows/ci.yml](https://github.com/elixir-horde/horde/actions/workflows/ci.yml/badge.svg)](https://github.com/elixir-horde/horde/actions/workflows/ci.yml) [![Hex Docs](https://img.shields.io/badge/hex-docs-lightgreen.svg)](https://hexdocs.pm/horde)
+# Horde
 
+[![Hex version](https://img.shields.io/hexpm/v/horde.svg)](https://hex.pm/packages/horde)
+[![Hex documentation](https://img.shields.io/badge/docs-hexdocs-purple.svg)](https://hexdocs.pm/horde)
+[![CI](https://github.com/elixir-horde/horde/actions/workflows/ci.yml/badge.svg)](https://github.com/elixir-horde/horde/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/elixir-horde/horde/blob/master/LICENSE)
 
-Distribute your application over multiple servers with Horde.
+**A distributed supervisor and process registry for Elixir applications.**
 
-Horde is comprised of `Horde.DynamicSupervisor`, a distributed supervisor, and `Horde.Registry`, a distributed registry. Horde is built on top of [DeltaCrdt](https://github.com/derekkraan/delta_crdt_ex).
+Horde helps you start, name, and find processes across a cluster of connected
+Erlang nodes. It uses [DeltaCrdt](https://github.com/derekkraan/delta_crdt_ex)
+to share membership and process information between replicas.
 
-Read the [full documentation](https://hexdocs.pm/horde) on hexdocs.pm.
+[Getting started](https://hexdocs.pm/horde/getting_started.html) |
+[Cluster setup](https://hexdocs.pm/horde/libcluster.html) |
+[Consistency guide](https://hexdocs.pm/horde/eventual_consistency.html) |
+[API reference](https://hexdocs.pm/horde)
 
-There is an [introductory blog post](https://web.archive.org/web/20250815064919/https://moosecode.nl/blog/introducing_horde) and a [getting started guide](https://web.archive.org/web/20250914111642/https://moosecode.nl/blog/getting_started_horde). You can also find me in the Elixir slack channel #horde.
+## What Horde provides
 
-Daniel Azuma gave [a great talk](https://www.youtube.com/watch?v=nLApFANtkHs) at ElixirConf US 2018 where he demonstrated Horde's Supervisor and Registry.
+- **`Horde.DynamicSupervisor`** starts and supervises processes across a
+  cluster. When a node leaves, eligible processes can be restarted on remaining
+  nodes; their in-memory state is not transferred.
+- **`Horde.Registry`** associates names with processes across the cluster and
+  supports `:via` tuples for addressing them.
+- **Dynamic membership** lets Horde track visible Erlang nodes automatically,
+  or use membership configured by your application.
 
-Since Horde is built on CRDTs, it is eventually (as opposed to immediately) consistent, although it does sync its state with its neighbours rather aggressively. Cluster membership in Horde is fully dynamic; nodes can be added and removed at any time and Horde will continue to operate as expected. `Horde.DynamicSupervisor` also uses a hash ring to limit any possible race conditions to times when cluster membership is changing. 
+For example, two nodes can each run a registry and a supervisor. Their CRDTs
+exchange metadata, while workers run on the nodes that supervise them:
 
-`Horde.Registry` and `Horde.DynamicSupervisor` are both designed to stay as close as possible to the API and behavior of their counterparts in Elixir’s standard library. For most scenarios, they can be used as drop-in replacements with minimal changes required.
+```text
+Node A                                      Node B
+Registry          <---- CRDT sync ---->     Registry
+DynamicSupervisor <---- CRDT sync ---->     DynamicSupervisor
+    |                                           |
+  workers                                     workers
+```
 
-Some differences do exist — such as the current lack of support for keys: :duplicate in Horde.Registry — but these divergences occur only when standard library behavior does not translate well to a system that is inherently distributed.
-
-Our goal is to keep these differences to the absolute minimum necessary, while ensuring that Horde remains reliable, consistent, and optimized for distributed environments. See [documentation of Horde.DynamicSupervisor.start_link/1](https://hexdocs.pm/horde/Horde.DynamicSupervisor.html#start_link/1) for details.
-
-## Running a single global process
-
-If you simply need to run a single process as a singleton in your cluster, I would encourage you to look at [Highlander](https://hex.pm/packages/highlander) or [HighlanderPG](https://hex.pm/packages/highlander_pg) instead, as one of these may fit your use case better.
-
-## 1.0 release
-
-Help us get to 1.0, please fill out our [very short survey](https://docs.google.com/forms/d/e/1FAIpQLSd0fGMuELJIKAiaR1XlvHKjpSo024cojktXjp4ASM7MSXTYfg/viewform?usp=sf_link) and report any issues you encounter when using Horde.
-
-## Fault tolerance
-
-If a node fails (or otherwise becomes unreachable) then Horde.DynamicSupervisor will redistribute processes among the remaining nodes.
-
-You can choose what to do in the event of a network partition by specifying `:distribution_strategy` in the options for `Horde.DynamicSupervisor.start_link/2`. Setting this option to `Horde.UniformDistribution` (which is the default) distributes processes using a hash mechanism among all reachable nodes. In the event of a network partition, both sides of the partition will continue to operate. Setting it to `Horde.UniformQuorumDistribution` will operate in the same way, but will shut down if less than half of the cluster is reachable.
-
-## CAP Theorem
-
-Horde is eventually consistent, which means that Horde can guarantee availability and partition tolerancy. Horde cannot guarantee consistency. This means you may end up with duplicate processes in your cluster. Horde does aggressively synchronize between nodes (this is also tunable), but ultimately, depending on the tuning parameters you choose and the quality of the network, there are conditions under which it is possible to have duplicate processes in your cluster. Horde.Registry terminates duplicate processes as soon as they are discovered with a special exit code, so you'll always know when this is happening. See [this page in the docs](https://hexdocs.pm/horde/eventual_consistency.html#horde-registry-merge-conflict) for more details.
-
-_NOTE: Since Horde 0.6.0, Horde.DynamicSupervisor ignores the `id` of a child spec (as Elixir.DynamicSupervisor does), and therefore does not guarantee that each `id` will be unique in the cluster (as it did pre-0.6.0). If you want to uniquely name your processes in a cluster, use Horde.Registry for this purpose. Having both Horde.DynamicSupervisor and Horde.Registry checking for uniqueness was subject to a race condition where Horde.DynamicSupervisor would choose process A to survive and Horde.Registry would choose process B to survive, resulting in both processes being killed._
-
-## Graceful shutdown
-
-Using `Horde.DynamicSupervisor.stop/3` will cause the local supervisor to stop and any processes it was running will be shut down and redistributed to remaining supervisors in the horde. (This should happen automatically if `:init.stop()` is called).
+Horde's APIs resemble Elixir's `DynamicSupervisor` and `Registry`, but they are
+not interchangeable in every situation. In particular, distributed state is
+eventually consistent: different nodes can temporarily disagree, and duplicate
+processes can exist during failures or membership changes. See
+[Consistency and trade-offs](#consistency-and-trade-offs) before relying on
+cluster-wide uniqueness.
 
 ## Installation
 
-Horde is [available in Hex](https://hex.pm/packages/horde).
-
-The package can be installed by adding `horde` to your list of dependencies in `mix.exs`:
+Add Horde to your dependencies in `mix.exs`:
 
 ```elixir
 def deps do
   [
-    {:horde, "~> 0.8.5"}
+    {:horde, "~> 0.10.0"}
   ]
 end
 ```
 
-## Usage
+Then run `mix deps.get`. See [Hex](https://hex.pm/packages/horde) for available
+releases and their requirements.
 
-Here is a small taste of Horde's usage. See the full docs at [https://hexdocs.pm/horde](https://hexdocs.pm/horde) for more information and examples. There is also an example application at `examples/hello_world` that you can refer to if you get stuck.
+## Quick start
 
-Starting `Horde.DynamicSupervisor`:
+Add a registry and a dynamic supervisor to your application's supervision tree:
 
 ```elixir
 defmodule MyApp.Application do
   use Application
+
   def start(_type, _args) do
     children = [
-      {Horde.DynamicSupervisor, [name: MyApp.DistributedSupervisor, strategy: :one_for_one]}
+      {Horde.Registry, name: MyApp.Registry, keys: :unique, members: :auto},
+      {Horde.DynamicSupervisor,
+       name: MyApp.DistributedSupervisor, strategy: :one_for_one, members: :auto}
     ]
-    Supervisor.start_link(children, strategy: :one_for_one)
+
+    Supervisor.start_link(children, strategy: :one_for_one, name: MyApp.Supervisor)
   end
 end
 ```
 
-Adding a child to the supervisor:
+Ensure your application's `application/0` configuration in `mix.exs` includes
+`mod: {MyApp.Application, []}`.
+
+Define a worker in `lib/my_app/worker.ex` that registers its name through Horde:
 
 ```elixir
-# Add a Task
-Horde.DynamicSupervisor.start_child(MyApp.DistributedSupervisor, %{id: :task, start: {Task, :start_link, [:infinity]}})
+defmodule MyApp.Worker do
+  use GenServer
 
-# Add an Agent
-Horde.DynamicSupervisor.start_child(MyApp.DistributedSupervisor, %{id: :agent, start: {Agent, :start_link, [fn -> %{} end]}})
+  def start_link(name) do
+    case GenServer.start_link(__MODULE__, name, name: via(name)) do
+      {:error, {:already_started, _pid}} -> :ignore
+      result -> result
+    end
+  end
 
-# Add a GenServer: You need a previously defined GenServer to call the one
-# liner below.  We have a test ("graceful shutdown") in
-# `test/supervisor_test.exs` that exercises and displays that behavior. After
-# defined, it would be very similar to this:
-Horde.DynamicSupervisor.start_child(MyApp.DistributedSupervisor, %{id: :gen_server, start: {GenServer, :start_link, [DefinedGenServer, {500, pid}]}})
+  def via(name), do: {:via, Horde.Registry, {MyApp.Registry, name}}
+
+  @impl true
+  def init(name), do: {:ok, name}
+
+  @impl true
+  def handle_call(:ping, _from, name), do: {:reply, {:pong, name}, name}
+end
 ```
 
-And so on. The public API should be the same as `Elixir.DynamicSupervisor` (and please open an issue if you find a difference).
-
-Joining supervisors into a single distributed supervisor can be done using `Horde.Cluster`:
+Start the application with `iex -S mix`, then start and address the worker:
 
 ```elixir
-{:ok, supervisor_1} = Horde.DynamicSupervisor.start_link(name: :distributed_supervisor_1, strategy: :one_for_one)
-{:ok, supervisor_2} = Horde.DynamicSupervisor.start_link(name: :distributed_supervisor_2, strategy: :one_for_one)
-{:ok, supervisor_3} = Horde.DynamicSupervisor.start_link(name: :distributed_supervisor_3, strategy: :one_for_one)
+{:ok, _pid} = Horde.DynamicSupervisor.start_child(
+  MyApp.DistributedSupervisor,
+  {MyApp.Worker, "alice"}
+)
 
-Horde.Cluster.set_members(:distributed_supervisor_1, [:distributed_supervisor_1, :distributed_supervisor_2, :distributed_supervisor_3])
-# supervisor_1, supervisor_2 and supervisor_3 will be joined in a single cluster.
+{:pong, "alice"} = GenServer.call(MyApp.Worker.via("alice"), :ping)
 ```
 
+The worker treats an already-registered name as `:ignore`, which is useful when
+a supervised process is restarted after a naming conflict. This example works
+on one node; see the next section to connect multiple nodes. Registry updates
+propagate asynchronously between nodes, so remote lookups may need to be
+retried.
 
-# Other projects
+## Connecting a cluster
 
-Useful libraries that use or extend Horde functionalities.
+Horde manages its own membership, but **does not discover or connect Erlang
+nodes**. Connect nodes yourself or use a library such as
+[libcluster](https://hexdocs.pm/libcluster).
 
-## [Horde.Process](https://github.com/tyler-eon/horde-process)
+Run the application on each node with a unique Erlang node name and a shared
+cookie, and connect the nodes. For a local-only example, start two terminals:
 
-An opinionated but configurable means of quickly creating GenServer modules that are intended to be managed and distributed via Horde.
+```bash
+iex --name node1@127.0.0.1 --cookie local_demo -S mix
+iex --name node2@127.0.0.1 --cookie local_demo -S mix
+```
 
-# Contributing
+In the first terminal, connect to the second node:
 
-Contributions are welcome! Feel free to open an issue if you'd like to discuss a problem or a possible solution. Pull requests are much appreciated.
+```elixir
+Node.connect(:"node2@127.0.0.1")
+```
+
+Use the same registry and supervisor names on each node. With `members: :auto`,
+each Horde component tracks visible connected nodes. Alternatively, configure
+membership explicitly with
+[`Horde.Cluster.set_members/2`](https://hexdocs.pm/horde/Horde.Cluster.html#set_members/2).
+Membership and registry updates take time to propagate.
+
+Only trusted nodes should be allowed to join the Erlang cluster. The example
+cookie is for local development only; use a strong secret in production and
+protect the distribution network and cookie. For configuration examples, see the
+[cluster setup guide](https://hexdocs.pm/horde/libcluster.html).
+
+## Consistency and trade-offs
+
+Horde favors availability and eventual convergence over immediate global
+consistency:
+
+- **Names are not globally unique at every instant.** Concurrent registrations,
+  partitions, and membership changes can produce conflicts. When a registry
+  resolves a conflict, it sends a `:name_conflict` exit signal to the losing
+  process. Design workers and their side effects for possible duplication.
+- **A child spec's `:id` is not a cluster-wide uniqueness guarantee.** Use
+  `Horde.Registry` to name processes, while accounting for the consistency
+  limits above. `Horde.Registry` supports `keys: :unique`, not `:duplicate` or
+  registry partitions.
+- **A restart is not state migration.** Supervised processes may restart on
+  another node after a failure, but their process state must be restored by the
+  application if needed.
+- **Distribution strategy matters.** `Horde.UniformDistribution` is the
+  default. `Horde.UniformQuorumDistribution` adds a quorum requirement and can
+  reduce availability when the cluster is partitioned. Quorum depends on the
+  node's membership view; consider how `members: :auto` affects that view.
+  See
+  [`Horde.DistributionStrategy`](https://hexdocs.pm/horde/Horde.DistributionStrategy.html)
+  and the [consistency guide](https://hexdocs.pm/horde/eventual_consistency.html)
+  for details.
+
+If you only need a single global process, also consider
+[Highlander](https://hex.pm/packages/highlander) or
+[HighlanderPG](https://hex.pm/packages/highlander_pg).
+
+## Operating Horde
+
+- Configure node discovery and monitor membership; Horde does not establish
+  Erlang connections for you.
+- Choose synchronization settings for your workload. Shorter sync intervals
+  can improve propagation time but increase network traffic.
+- In long-lived clusters, rolling deployments and autoscaling can leave old
+  replica identifiers in the CRDT's synchronization history, increasing network
+  traffic. The optional `:prune_dots_after` setting removes identifiers no
+  longer referenced by stored values. It is disabled by default: if a
+  disconnected replica returns after the configured interval, removed values
+  can reappear. See the
+  [causal history guide](https://github.com/elixir-horde/horde/blob/master/guides/getting_started.md#controlling-crdt-causal-history)
+  before enabling it.
+- Plan for graceful shutdown and state recovery. See
+  [`Horde.DynamicSupervisor`](https://hexdocs.pm/horde/Horde.DynamicSupervisor.html)
+  and the [state handoff guide](https://hexdocs.pm/horde/state_handoff.html).
+
+## Learn more
+
+- [Getting started guide](https://hexdocs.pm/horde/getting_started.html)
+- [Example application](https://github.com/elixir-horde/horde/tree/master/examples/hello_world)
+- [Introducing Horde](https://web.archive.org/web/20250815064919/https://moosecode.nl/blog/introducing_horde)
+- [ElixirConf US 2018 talk by Daniel Azuma](https://www.youtube.com/watch?v=nLApFANtkHs)
+- [Horde.Process](https://hex.pm/packages/horde_process), a library built on Horde
+
+Help us get to 1.0 by filling out the
+[project survey](https://docs.google.com/forms/d/e/1FAIpQLSd0fGMuELJIKAiaR1XlvHKjpSo024cojktXjp4ASM7MSXTYfg/viewform).
+You can also find the community in the Elixir Slack `#horde` channel.
+
+## Contributing
+
+Bug reports, documentation improvements, tests, and pull requests are welcome.
+See the [contribution guide](https://github.com/elixir-horde/horde/blob/master/CONTRIBUTING.md)
+and our [security policy](https://github.com/elixir-horde/horde/blob/master/SECURITY.md).
+
+## License
+
+Horde is available under the [MIT License](https://github.com/elixir-horde/horde/blob/master/LICENSE).
