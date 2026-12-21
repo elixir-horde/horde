@@ -76,6 +76,52 @@ There are also some additional options for Horde.Registry:
 
 See the documentation for `Horde.Registry` for more information.
 
+## Controlling CRDT causal history
+
+Each Horde registry and dynamic supervisor runs a CRDT replica. When a replica
+restarts, it receives a new identifier; the identifiers of old replicas remain
+in the causal history even after their data is removed. In a long-lived cluster
+that uses rolling deployments or autoscaling, the history can therefore keep
+growing even when the number of live nodes and registered processes stays
+roughly constant.
+
+Each sync sends this history to neighbours, including when there are no new
+values. As it grows, it increases network traffic and the work required to
+process syncs. The effect is especially noticeable in larger clusters and can
+increase cross-zone transfer costs. In one
+[reported deployment](https://github.com/elixir-horde/horde/issues/300), each
+CRDT accumulated roughly 28,000 identifiers and a causal context of about
+200 KB after months of rolling deployments.
+
+Increasing `:sync_interval` reduces sync frequency but delays propagation and
+does not shrink the history. To opt in to pruning identifiers no longer
+referenced by stored values, set `:prune_dots_after` (in milliseconds) on both
+the registry and supervisor:
+
+```elixir
+children = [
+  {Horde.Registry,
+   name: MyRegistry, keys: :unique, delta_crdt_options: [prune_dots_after: 86_400_000]},
+  {Horde.DynamicSupervisor,
+   name: MySupervisor, strategy: :one_for_one, delta_crdt_options: [prune_dots_after: 86_400_000]}
+]
+```
+
+The interval is how long an identifier must remain unreferenced before it can
+be removed. Pruning does not remove identifiers still referenced by stored values
+and does not guarantee a fixed upper bound on the history.
+
+Pruning is disabled by default (`:infinity`). If a disconnected replica still
+holds a removed value after its identifier is pruned, that value can reappear
+when the replica reconnects.
+Choose an interval much longer than any expected partition or disconnection;
+the example is not necessarily safe for your deployment. Configure pruning on
+every replica, as a replica without it can propagate old history again.
+
+Alternatively, set `config :delta_crdt, prune_dots_after: 86_400_000` as the
+application-wide default. An explicit `:prune_dots_after` option, including
+`:infinity`, takes precedence over that default.
+
 ## Running a GenServer
 
 Let's create a very simple GenServer that we will use to run in our example application to test things out a little.
