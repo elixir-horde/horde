@@ -2,7 +2,8 @@ defmodule DynamicSupervisorTakeoverTest do
   use ExUnit.Case, async: false
 
   setup do
-    nodes = LocalCluster.start_nodes("takeover-#{System.unique_integer([:positive])}", 2)
+    cluster = start_supervised!({LocalCluster, {2, []}})
+    {:ok, nodes} = LocalCluster.nodes(cluster)
 
     for n <- nodes do
       :erpc.call(n, Application, :ensure_all_started, [:test_app])
