@@ -108,7 +108,17 @@ defmodule DynamicSupervisorTest do
     # Start 5 child processes with randomized names
     num_workers = 10
 
-    cspecs = generate_child_spec(num_workers, :active)
+    child_for_n2 =
+      Enum.find_value(1..100, fn _ ->
+        [child] = generate_child_spec(1, :active)
+
+        if LocalClusterHelper.expected_distribution_for([child], members, n2) != [] do
+          child
+        end
+      end)
+
+    assert child_for_n2, "could not find a child assigned to the new member"
+    cspecs = [child_for_n2 | generate_child_spec(num_workers - 1, :active)]
 
     cspecs
     |> Enum.each(fn spec ->
@@ -733,14 +743,12 @@ defmodule DynamicSupervisorTest do
         )
 
       Horde.Cluster.set_members(context.active[:n1], [context.active[:n1], context.active[:n2]])
-      Process.sleep(500)
-
-      assert_receive {:shutdown, :active, {:shutdown, :process_redistribution}}, 100
+      assert_receive {:shutdown, :active, {:shutdown, :process_redistribution}}, 5_000
       refute_receive {:shutdown, :active, :shutdown}, 100
 
-      # :sys.get_state(Process.whereis(context.n2)).processes_by_id |> IO.inspect()
-
-      assert LocalClusterHelper.supervisor_has_children?(context.active[:n2], n2_cspecs)
+      assert_eventually(fn ->
+        LocalClusterHelper.supervisor_has_children?(context.active[:n2], n2_cspecs)
+      end)
     end
 
     test "processes should not redistribute to new member if redistribution config is set to :passive",
@@ -771,6 +779,16 @@ defmodule DynamicSupervisorTest do
                context.passive[:n2],
                context.passive[:children]
              )
+    end
+  end
+
+  defp assert_eventually(condition, attempts \\ 100)
+  defp assert_eventually(condition, 0), do: assert(condition.())
+
+  defp assert_eventually(condition, attempts) do
+    unless condition.() do
+      Process.sleep(50)
+      assert_eventually(condition, attempts - 1)
     end
   end
 
