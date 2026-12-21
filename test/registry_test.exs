@@ -1117,6 +1117,8 @@ defmodule RegistryTest do
         {:crdt_update, [{:add, {:key, "key"}, {{registry, this_node}, incoming_pid, :new}}]}
       )
 
+      _ = :sys.get_state(registry)
+
       assert [{^existing_pid, :old}] =
                await_lookup(registry, "key", [{existing_pid, :old}])
 
