@@ -284,7 +284,8 @@ defmodule Horde.RegistryImpl do
   # unknown and must never be treated as dead. When neither process is confirmed
   # alive, keep local ETS aligned with an unknown CRDT winner so lookup recovers
   # once the holder becomes reachable, without mutating the CRDT or exiting the
-  # incumbent.
+  # incumbent, unless replacing an in-cluster unknown incumbent with a missing
+  # member would cause lookup/2 to return [].
   defp resolve_key_conflict(
          state,
          key,
@@ -295,6 +296,8 @@ defmodule Horde.RegistryImpl do
          other_pid,
          other_value
        ) do
+    incoming_member? = member_in_cluster?(state, member)
+
     case {process_status(state, pid), process_status(state, other_pid)} do
       {:alive, :alive} ->
         unregister_local(state, key, other_pid)
@@ -327,10 +330,13 @@ defmodule Horde.RegistryImpl do
         insert_key(state, key, member, pid, value)
         :inserted
 
-      {{:unknown, _reason}, {:unknown, _other_reason}} ->
+      {{:unknown, _reason}, {:unknown, _other_reason}} when incoming_member? ->
         unregister_local(state, key, other_pid)
         insert_key(state, key, member, pid, value)
         :inserted
+
+      {{:unknown, _reason}, {:unknown, _other_reason}} ->
+        :dropped
 
       {:dead, _existing_status} ->
         :dropped
@@ -381,6 +387,10 @@ defmodule Horde.RegistryImpl do
 
   defp process_status(state, pid) do
     Horde.Registry.process_status(state.transport, pid, state.lookup_timeout)
+  end
+
+  defp member_in_cluster?(state, member) do
+    :ets.member(state.members_ets_table, member)
   end
 
   def handle_call({:set_members, members}, _from, state) do

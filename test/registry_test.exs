@@ -1153,6 +1153,40 @@ defmodule RegistryTest do
       Process.exit(incoming_pid, :kill)
     end
 
+    test "an unavailable incoming process from a missing member does not replace an unavailable incumbent" do
+      registry = start_registry(keys: :unique, transport: TestTransport)
+      existing_pid = start_registered_process(registry, "key", :old)
+      incoming_pid = start_registered_process(registry, "other", :new)
+      missing_member = {:missing_registry, :other@node}
+
+      TestTransport.put_status(existing_pid, :unknown)
+      TestTransport.put_status(incoming_pid, :unknown)
+
+      DeltaCrdt.put(
+        :"#{registry}.Crdt",
+        {:key, "key"},
+        {missing_member, incoming_pid, :new},
+        :infinity
+      )
+
+      _ = :sys.get_state(registry)
+
+      assert_raise Horde.Registry.LookupError, fn ->
+        Horde.Registry.lookup(registry, "key")
+      end
+
+      assert_raise Horde.Registry.LookupError, fn ->
+        Horde.Registry.register(registry, "key", :duplicate)
+      end
+
+      TestTransport.put_status(existing_pid, :alive)
+
+      assert [{^existing_pid, :old}] = Horde.Registry.lookup(registry, "key")
+
+      Process.exit(existing_pid, :kill)
+      Process.exit(incoming_pid, :kill)
+    end
+
     test "an unavailable incoming process replaces a dead incumbent so lookup recovers" do
       registry = start_registry(keys: :unique, transport: TestTransport)
       existing_pid = start_registered_process(registry, "key", :old)
