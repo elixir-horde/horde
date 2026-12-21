@@ -18,7 +18,8 @@ defmodule Horde.RegistryImpl do
             members_ets_table: atom() | nil,
             listeners: [atom()],
             transport: module(),
-            lookup_timeout: pos_integer()
+            lookup_timeout: pos_integer(),
+            pending_conflicts: %{optional(term()) => {Horde.Cluster.member(), pid(), term()}}
           }
 
     defstruct name: nil,
@@ -30,7 +31,8 @@ defmodule Horde.RegistryImpl do
               members_ets_table: nil,
               listeners: [],
               transport: Horde.ClusterTransport.Erlang,
-              lookup_timeout: 5_000
+              lookup_timeout: 5_000,
+              pending_conflicts: %{}
   end
 
   @spec child_spec(options :: list()) :: Supervisor.child_spec()
@@ -197,6 +199,7 @@ defmodule Horde.RegistryImpl do
     new_nodes = Enum.map(new_members, fn {_name, node} -> node end) |> MapSet.new()
 
     %{state | members: new_members, nodes: new_nodes}
+    |> retry_pending_conflicts(member)
   end
 
   defp process_diff(state, {:remove, {:member, member}}) do
@@ -215,6 +218,8 @@ defmodule Horde.RegistryImpl do
   end
 
   defp process_diff(state, {:add, {:key, key}, {member, pid, value}}) do
+    state = clear_pending_conflict(state, key)
+
     case :ets.lookup(state.keys_ets_table, key) do
       [{^key, other_member, {other_pid, other_value}}] when other_pid != pid ->
         case resolve_key_conflict(
@@ -234,8 +239,13 @@ defmodule Horde.RegistryImpl do
               send(listener, {:register, state.name, key, pid, value})
             end
 
+            state
+
+          :deferred ->
+            put_in(state.pending_conflicts[key], {member, pid, value})
+
           :dropped ->
-            :ok
+            state
         end
 
       _ ->
@@ -245,12 +255,14 @@ defmodule Horde.RegistryImpl do
         for listener <- state.listeners do
           send(listener, {:register, state.name, key, pid, value})
         end
-    end
 
-    state
+        state
+    end
   end
 
   defp process_diff(state, {:remove, {:key, key}}) do
+    state = clear_pending_conflict(state, key)
+
     with [{^key, member, {pid, value}}] <- :ets.lookup(state.keys_ets_table, key),
          true <- node(pid) == node(),
          true <- member == fully_qualified_name(state.name),
@@ -336,7 +348,7 @@ defmodule Horde.RegistryImpl do
         :inserted
 
       {{:unknown, _reason}, {:unknown, _other_reason}} ->
-        :dropped
+        :deferred
 
       {:dead, _existing_status} ->
         :dropped
@@ -391,6 +403,27 @@ defmodule Horde.RegistryImpl do
 
   defp member_in_cluster?(state, member) do
     :ets.member(state.members_ets_table, member)
+  end
+
+  defp clear_pending_conflict(state, key) do
+    %{state | pending_conflicts: Map.delete(state.pending_conflicts, key)}
+  end
+
+  defp retry_pending_conflicts(state, member) do
+    Enum.reduce(state.pending_conflicts, state, fn
+      {key, {^member, pid, value} = entry}, state ->
+        state = clear_pending_conflict(state, key)
+
+        # A newer CRDT update may already have superseded this deferred diff.
+        if DeltaCrdt.get(crdt_name(state.name), {:key, key}, :infinity) == entry do
+          process_diff(state, {:add, {:key, key}, {member, pid, value}})
+        else
+          state
+        end
+
+      _, state ->
+        state
+    end)
   end
 
   def handle_call({:set_members, members}, _from, state) do

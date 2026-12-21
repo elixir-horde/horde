@@ -1187,6 +1187,63 @@ defmodule RegistryTest do
       Process.exit(incoming_pid, :kill)
     end
 
+    test "a deferred conflict is resolved when the incoming member appears" do
+      registry = start_registry(keys: :unique, transport: TestTransport)
+      existing_pid = start_registered_process(registry, "key", :old)
+      incoming_pid = start_registered_process(registry, "other", :new)
+      member = {:later_registry, node()}
+      crdt = :"#{registry}.Crdt"
+
+      TestTransport.put_status(existing_pid, :unknown)
+      TestTransport.put_status(incoming_pid, :unknown)
+
+      DeltaCrdt.put(crdt, {:key, "key"}, {member, incoming_pid, :new}, :infinity)
+      _ = :sys.get_state(registry)
+
+      assert_raise Horde.Registry.LookupError, fn ->
+        Horde.Registry.register(registry, "key", :duplicate)
+      end
+
+      DeltaCrdt.put(crdt, {:member, member}, 1, :infinity)
+      _ = :sys.get_state(registry)
+      TestTransport.put_status(incoming_pid, :alive)
+
+      assert [{^incoming_pid, :new}] = Horde.Registry.lookup(registry, "key")
+      assert Process.alive?(existing_pid)
+
+      Process.exit(existing_pid, :kill)
+      Process.exit(incoming_pid, :kill)
+    end
+
+    test "a deferred conflict does not overwrite a newer CRDT winner" do
+      registry = start_registry(keys: :unique, transport: TestTransport)
+      existing_pid = start_registered_process(registry, "key", :old)
+      deferred_pid = start_registered_process(registry, "other", :deferred)
+      winner_pid = start_registered_process(registry, "third", :winner)
+      member = {:later_registry, node()}
+      crdt = :"#{registry}.Crdt"
+
+      TestTransport.put_status(existing_pid, :unknown)
+      TestTransport.put_status(deferred_pid, :unknown)
+      DeltaCrdt.put(crdt, {:key, "key"}, {member, deferred_pid, :deferred}, :infinity)
+      _ = :sys.get_state(registry)
+
+      :sys.suspend(registry)
+      TestTransport.put_status(deferred_pid, :alive)
+      DeltaCrdt.put(crdt, {:member, member}, 1, :infinity)
+      DeltaCrdt.put(crdt, {:key, "key"}, {{registry, node()}, winner_pid, :winner}, :infinity)
+      :sys.resume(registry)
+      _ = :sys.get_state(registry)
+
+      assert [{^winner_pid, :winner}] = Horde.Registry.lookup(registry, "key")
+      assert {{^registry, _}, ^winner_pid, :winner} = DeltaCrdt.get(crdt, {:key, "key"})
+      assert Process.alive?(deferred_pid)
+
+      Process.exit(existing_pid, :kill)
+      Process.exit(deferred_pid, :kill)
+      Process.exit(winner_pid, :kill)
+    end
+
     test "an unavailable incoming process replaces a dead incumbent so lookup recovers" do
       registry = start_registry(keys: :unique, transport: TestTransport)
       existing_pid = start_registered_process(registry, "key", :old)
