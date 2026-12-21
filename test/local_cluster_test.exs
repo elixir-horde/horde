@@ -3,7 +3,8 @@ defmodule LocalClusterTest do
   use ExUnit.Case, async: false
 
   setup do
-    nodes = LocalCluster.start_nodes("cluster-#{:rand.uniform(1000)}", 2)
+    cluster = start_supervised!({LocalCluster, {2, []}})
+    {:ok, nodes} = LocalCluster.nodes(cluster)
 
     _ =
       for n <- nodes do

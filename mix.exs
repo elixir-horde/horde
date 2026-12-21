@@ -36,7 +36,7 @@ defmodule Horde.MixProject do
       {:ex_doc, "~> 0.16", only: :dev, runtime: false},
       {:benchee, "> 0.0.1", only: :dev, runtime: false},
       {:stream_data, "~> 1.4", only: :test},
-      {:local_cluster, "~> 1.1", only: :test},
+      {:local_cluster, "~> 2.1", only: :test},
       {:schism, "~> 1.0.1", only: :test},
       {:dialyxir, "~> 1.4.3", only: [:dev, :test], runtime: false},
       {:test_app, path: "test_app", only: [:test]}

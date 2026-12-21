@@ -4,7 +4,8 @@ defmodule NetSplitTest do
 
   @tag :skip
   test "test netsplit" do
-    nodes = LocalCluster.start_nodes("loner-cluster", 4, files: [__ENV__.file])
+    cluster = start_supervised!({LocalCluster, {4, [files: [__ENV__.file]]}})
+    {:ok, nodes} = LocalCluster.nodes(cluster)
 
     [n1, n2, n3, _n4] = nodes
 
