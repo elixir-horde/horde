@@ -8,16 +8,30 @@ env:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
-        elixir-version: ["1.20", "1.19", "1.18"]
-        otp-version: ["29", "28", "27"]
-        exclude:
-          - elixir-version: "1.19"
-            otp-version: "29"
+        include:
+          - elixir-version: "1.14"
+            otp-version: "25"
+          - elixir-version: "1.15"
+            otp-version: "26"
+          - elixir-version: "1.16"
+            otp-version: "26"
+          - elixir-version: "1.17"
+            otp-version: "27"
           - elixir-version: "1.18"
+            otp-version: "27"
+          - elixir-version: "1.19"
+            otp-version: "27"
+          - elixir-version: "1.19"
+            otp-version: "28"
+          - elixir-version: "1.20"
+            otp-version: "27"
+          - elixir-version: "1.20"
+            otp-version: "28"
+          - elixir-version: "1.20"
             otp-version: "29"
 
     name: Tests

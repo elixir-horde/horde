@@ -12,7 +12,7 @@ Please include:
 For security concerns, please contact the maintainers privately rather than opening a public issue.
 
 ## Setting up
-Horde requires Elixir 1.11 or later. Install Elixir and Erlang/OTP, then fetch the dependencies:
+Horde requires Elixir 1.14 or later. Install Elixir and Erlang/OTP, then fetch the dependencies:
 
 ```elixir
 mix deps.get
