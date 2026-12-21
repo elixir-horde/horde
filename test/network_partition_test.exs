@@ -5,13 +5,14 @@ defmodule NetworkPartitionTest do
   @retry_sleep_ms 100
 
   setup do
-    nodes = LocalCluster.start_nodes("cluster#{:erlang.unique_integer()}", 2)
+    cluster = start_supervised!({LocalCluster, {2, []}})
+    {:ok, nodes} = LocalCluster.nodes(cluster)
 
     for n <- nodes do
       :erpc.call(n, Application, :ensure_all_started, [:test_app])
     end
 
-    [nodes: nodes]
+    [cluster: cluster, nodes: nodes]
   end
 
   test "recovers as expected in case of network partition", %{nodes: [n1, n2] = nodes} do
@@ -51,7 +52,10 @@ defmodule NetworkPartitionTest do
     assert true = :erpc.call(node(pid), Process, :alive?, [pid])
   end
 
-  test "recovers as expected in case of node stopping", %{nodes: [n1, n2] = nodes} do
+  test "recovers as expected in case of node stopping", %{
+    cluster: cluster,
+    nodes: [n1, n2] = nodes
+  } do
     assert {:ok, _pid1} =
              Horde.DynamicSupervisor.start_child(
                {TestSup, n1},
@@ -78,7 +82,7 @@ defmodule NetworkPartitionTest do
     Process.sleep(100)
 
     Logger.info("stopping #{n2}")
-    LocalCluster.stop_nodes([n2])
+    :ok = LocalCluster.stop(cluster, n2)
 
     Process.sleep(100)
 

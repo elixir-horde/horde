@@ -202,8 +202,8 @@ defmodule ClusterTest do
 
   describe "auto cluster membership" do
     setup do
-      cluster = "cluster-#{:rand.uniform(1000)}"
-      nodes = LocalCluster.start_nodes(cluster, 2)
+      cluster = start_supervised!({LocalCluster, {2, []}})
+      {:ok, nodes} = LocalCluster.nodes(cluster)
 
       on_exit(fn ->
         :erpc.multicall(Node.list([:visible, :this]), Horde.NodeListener, :clear_all, [])
@@ -250,7 +250,8 @@ defmodule ClusterTest do
 
       Process.sleep(500)
 
-      [new] = LocalCluster.start_nodes("extra-cluster", 1)
+      extra = start_supervised!({LocalCluster, {1, []}}, id: :extra_cluster)
+      {:ok, [new]} = LocalCluster.nodes(extra)
 
       Process.sleep(500)
 
@@ -268,7 +269,7 @@ defmodule ClusterTest do
 
       Process.sleep(500)
 
-      LocalCluster.stop_nodes([hd(ctx.nodes)])
+      :ok = LocalCluster.stop(ctx.cluster, hd(ctx.nodes))
 
       Process.sleep(500)
 

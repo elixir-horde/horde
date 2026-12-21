@@ -2,7 +2,7 @@ defmodule RegistryRestartTest do
   use ExUnit.Case, async: false
 
   test "a stale entry left by a dead node must not kill a fresh registration" do
-    nodes = start_nodes(3)
+    {cluster, nodes} = start_nodes(3)
     [owner, survivor, fresh] = nodes
 
     join_reg([owner, survivor])
@@ -14,7 +14,7 @@ defmodule RegistryRestartTest do
 
     # the owner is gone for good: the name is hidden on the survivor,
     # but the raw entry is retained
-    LocalCluster.stop_nodes([owner])
+    :ok = LocalCluster.stop(cluster, owner)
 
     assert_raise ErlangError, ~r/LookupError/, fn ->
       :erpc.call(survivor, Horde.Registry, :lookup, [TestReg, :key])
@@ -41,7 +41,7 @@ defmodule RegistryRestartTest do
     # Start writer + reader early so their monotonic clocks age; start the
     # fresh writer late so its clock is ~0. This forces LWW inversion
     # (T_old > T_new) as after a VM restart with the same logical writer.
-    early = start_nodes(2)
+    {cluster, early} = start_nodes(2)
     [owner, survivor] = early
     join_reg([owner, survivor])
     Process.sleep(4_000)
@@ -51,7 +51,7 @@ defmodule RegistryRestartTest do
     assert [{^pid_old, nil}] = await_lookup(survivor, [{pid_old, nil}])
     ts_old = timestamp_for(survivor, pid_old)
 
-    LocalCluster.stop_nodes([owner])
+    :ok = LocalCluster.stop(cluster, owner)
 
     assert_raise ErlangError, ~r/LookupError/, fn ->
       :erpc.call(survivor, Horde.Registry, :lookup, [TestReg, :key])
@@ -59,7 +59,7 @@ defmodule RegistryRestartTest do
 
     assert [^pid_old] = select_pids(survivor)
 
-    [fresh] = start_nodes(1)
+    {_fresh_cluster, [fresh]} = start_nodes(1)
     {:ok, pid_new} = :erpc.call(fresh, Worker, :start, [:key])
     assert node(pid_new) == fresh
     assert [{^pid_new, nil}] = await_lookup(fresh, [{pid_new, nil}])
@@ -78,7 +78,8 @@ defmodule RegistryRestartTest do
   end
 
   defp start_nodes(count) do
-    nodes = LocalCluster.start_nodes("restart-#{System.unique_integer([:positive])}", count)
+    cluster = start_supervised!({LocalCluster, {count, []}}, id: make_ref())
+    {:ok, nodes} = LocalCluster.nodes(cluster)
 
     for n <- nodes do
       :erpc.call(n, Application, :ensure_all_started, [:test_app])
@@ -86,7 +87,7 @@ defmodule RegistryRestartTest do
       :ok = :erpc.call(n, Horde.Cluster, :set_members, [TestSup, [{TestSup, n}]])
     end
 
-    nodes
+    {cluster, nodes}
   end
 
   defp await_lookup(node, expected, attempts \\ 40)
