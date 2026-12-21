@@ -670,14 +670,27 @@ defmodule DynamicSupervisorTest do
 
   test "losing quorum doesn't crash when ProcessesSupervisor is already gone" do
     name = :"horde_#{:rand.uniform(100_000_000)}"
+    other = :"horde_#{:rand.uniform(100_000_000)}"
+    members = [name, other]
 
     start_supervised!(
       {Horde.DynamicSupervisor,
        name: name,
        strategy: :one_for_one,
        distribution_strategy: LocalQuorumOfTwo,
-       members: [name]}
+       members: members}
     )
+
+    start_supervised!(
+      {Horde.DynamicSupervisor,
+       name: other,
+       strategy: :one_for_one,
+       distribution_strategy: LocalQuorumOfTwo,
+       members: members},
+      id: other
+    )
+
+    assert :ok = Horde.DynamicSupervisor.wait_for_quorum(name, 5_000)
 
     {:ok, _} =
       Horde.DynamicSupervisor.start_child(name, {Task, fn -> Process.sleep(:infinity) end})
@@ -692,6 +705,7 @@ defmodule DynamicSupervisorTest do
     Process.exit(Process.whereis(:"#{name}.ProcessesSupervisor"), :kill)
 
     send(impl, {:set_members, [name]})
+    _ = :sys.get_state(impl)
 
     refute_receive {:DOWN, ^ref, _, _, _}, 200
     :sys.resume(root)

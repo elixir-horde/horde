@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Require Elixir 1.11 or newer and DeltaCrdt 0.6.6 or newer.
+- Require Elixir 1.14 or newer and DeltaCrdt 0.6.6 or newer.
 - Allow configuring DeltaCrdt's opt-in causal history pruning for registries and dynamic supervisors via `:delta_crdt_options`.
 
 ## 0.10.0
