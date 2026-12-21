@@ -105,6 +105,8 @@ defmodule Horde.Registry do
   See `Registry.start_link/1`.
 
   Does not accept `[partitions: x]`, nor `[keys: :duplicate]` as options.
+  The `:delta_crdt_options` option accepts `:prune_dots_after`; see
+  `Horde.DynamicSupervisor.start_link/1` for its safety implications.
   """
   def start_link(options) when is_list(options) do
     keys = [
@@ -197,7 +199,7 @@ defmodule Horde.Registry do
              crdt: DeltaCrdt.AWLWWMap,
              on_diffs: {Horde.RegistryImpl, :on_diffs, [name]},
              name: crdt_name(name)
-           ]},
+           ] ++ Map.to_list(Map.take(flags.delta_crdt_options, [:prune_dots_after]))},
           {Horde.RegistryImpl,
            [
              name: name,
@@ -584,11 +586,16 @@ defmodule Horde.Registry do
   end
 
   defp delta_crdt_options(options) do
-    %{
+    defaults = %{
       sync_interval: Keyword.get(options, :sync_interval, 300),
       max_sync_size: Keyword.get(options, :max_sync_size, :infinite),
       shutdown: Keyword.get(options, :shutdown, 30_000)
     }
+
+    case Keyword.fetch(options, :prune_dots_after) do
+      {:ok, value} -> Map.put(defaults, :prune_dots_after, value)
+      :error -> defaults
+    end
   end
 
   defp members(:auto, _name), do: :auto

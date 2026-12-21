@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Require Elixir 1.11 or newer and DeltaCrdt 0.6.6 or newer.
+- Allow configuring DeltaCrdt's opt-in causal history pruning for registries and dynamic supervisors via `:delta_crdt_options`.
+
 ## 0.10.0
 
 - Added optional TTL to Horde.DynamicSupervisor's `:proxy_operation` messages. The Time-to-Live defaults to :infinity for full backwards compatibility. This TTL helps prevent potential issues where messages could loop forever between a set of nodes which disagree on which node should execute the task.

@@ -7,7 +7,7 @@ defmodule Horde.MixProject do
     [
       app: :horde,
       version: @version,
-      elixir: "~> 1.7",
+      elixir: "~> 1.11",
       start_permanent: Mix.env() == :prod,
       elixirc_paths: elixirc_paths(Mix.env()),
       deps: deps(),
@@ -29,7 +29,7 @@ defmodule Horde.MixProject do
 
   defp deps do
     [
-      {:delta_crdt, "~> 0.6.2"},
+      {:delta_crdt, "~> 0.6.6"},
       {:libring, "~> 1.7"},
       {:telemetry, "~> 1.0 or ~> 0.4.0"},
       {:telemetry_poller, "~> 1.0 or ~> 0.5.0"},

@@ -111,6 +111,19 @@ defmodule Horde.DynamicSupervisor do
   Works like `DynamicSupervisor.start_link/1`. Extra options are documented here:
   - `:distribution_strategy`, defaults to `Horde.UniformDistribution`, but more are available - see `Horde.DistributionStrategy`
   - `:proxy_message_ttl`, defaults to `:infinity`. Can be set to an integer indicating the maximum number of times a message may be forwarded in a Horde.DynamicSupervisor cluster. Leaving it at infinity is genrally fine when using a stable distribution strategy such as `Horde.UniformDistribution`. Setting a TTL is helpful when migrating to a different distribution_strategy, or when using an algorithm with random distribution such as `Horde.UniformRandomDistribution`, as it will prevent messages from looping (near) infinitely.
+  - `:delta_crdt_options` accepts `:prune_dots_after` in milliseconds or `:infinity`.
+    In long-lived clusters with rolling deployments or autoscaling, restarted
+    replicas accumulate identifiers in the CRDT's causal history. This history
+    is sent to neighbours during syncs, increasing network traffic and processing
+    even if the number of live processes stays stable. Opt-in pruning removes
+    identifiers that remain unreferenced for the configured interval; it does
+    not impose a fixed size limit. Pruning is disabled by default. A replica that
+    remains disconnected longer than this interval can reintroduce removed values.
+    Choose an interval much longer than any expected partition or disconnection,
+    and configure pruning on every replica. When omitted, DeltaCrdt uses its
+    `:prune_dots_after` application configuration, defaulting to `:infinity`.
+    See the [getting started guide](getting_started.html#controlling-crdt-causal-history)
+    for an example and further details.
   """
   def start_link(options) when is_list(options) do
     keys = [
@@ -194,7 +207,7 @@ defmodule Horde.DynamicSupervisor do
              crdt: DeltaCrdt.AWLWWMap,
              on_diffs: {Horde.DynamicSupervisorImpl, :on_diffs, [name]},
              name: crdt_name(name)
-           ]},
+           ] ++ Map.to_list(Map.take(flags.delta_crdt_options, [:prune_dots_after]))},
           {Horde.DynamicSupervisorImpl,
            [
              name: name,
@@ -294,11 +307,16 @@ defmodule Horde.DynamicSupervisor do
   defp maybe_add_node_manager(children, _, _), do: children
 
   defp delta_crdt_options(options) do
-    %{
+    defaults = %{
       sync_interval: Keyword.get(options, :sync_interval, 300),
       max_sync_size: Keyword.get(options, :max_sync_size, :infinite),
       shutdown: Keyword.get(options, :shutdown, 30_000)
     }
+
+    case Keyword.fetch(options, :prune_dots_after) do
+      {:ok, value} -> Map.put(defaults, :prune_dots_after, value)
+      :error -> defaults
+    end
   end
 
   defp members(:auto, _name), do: :auto
