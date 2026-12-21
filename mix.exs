@@ -35,7 +35,7 @@ defmodule Horde.MixProject do
       {:telemetry_poller, "~> 1.0 or ~> 0.5.0"},
       {:ex_doc, "~> 0.16", only: :dev, runtime: false},
       {:benchee, "> 0.0.1", only: :dev, runtime: false},
-      {:stream_data, "~> 0.4", only: :test},
+      {:stream_data, "~> 1.4", only: :test},
       {:local_cluster, "~> 2.1", only: :test},
       {:schism, "~> 1.0.1", only: :test},
       {:dialyxir, "~> 1.4.3", only: [:dev, :test], runtime: false},
