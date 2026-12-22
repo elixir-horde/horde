@@ -76,6 +76,46 @@ defmodule ClusterTest do
   end
 
   describe ".set_members/2" do
+    test "coalesces registry neighbour updates during a membership burst" do
+      name = :batch_registry
+
+      start_supervised!(
+        {Horde.Registry, name: name, keys: :unique, delta_crdt_options: [sync_interval: 60_000]}
+      )
+
+      assert_coalesced_neighbours(name)
+    end
+
+    test "coalesces supervisor neighbour updates during a membership burst" do
+      name = :batch_supervisor
+
+      start_supervised!(
+        {Horde.DynamicSupervisor,
+         name: name, strategy: :one_for_one, delta_crdt_options: [sync_interval: 60_000]}
+      )
+
+      assert_coalesced_neighbours(name)
+    end
+
+    test "supervisor status changes do not resynchronize unchanged neighbours" do
+      name = :status_only_supervisor
+
+      start_supervised!(
+        {Horde.DynamicSupervisor,
+         name: name, strategy: :one_for_one, delta_crdt_options: [sync_interval: 60_000]}
+      )
+
+      impl = Process.whereis(name)
+      :sys.get_state(impl)
+      member = {:status_only_member, node()}
+      info = %Horde.DynamicSupervisor.Member{name: member, status: :uninitialized}
+
+      assert [] ==
+               capture_neighbour_updates(impl, fn ->
+                 send(impl, {:crdt_update, [{:add, {:member_node_info, member}, info}]})
+               end)
+    end
+
     test "returns true when registries joined" do
       {:ok, _reg1} =
         Horde.Registry.start_link(
@@ -275,6 +315,63 @@ defmodule ClusterTest do
 
       assert :auto_reg_remove |> Horde.Cluster.members() |> Keyword.values() |> Enum.sort() ==
                Enum.sort([node() | tl(ctx.nodes)])
+    end
+  end
+
+  defp assert_coalesced_neighbours(name) do
+    impl = Process.whereis(name)
+    :sys.get_state(impl)
+    :sys.suspend(impl)
+    members = for i <- 1..20, do: {:"batch_member_#{i}", node()}
+
+    updates =
+      capture_neighbour_updates(impl, fn ->
+        for member <- members do
+          send(impl, {:crdt_update, [{:add, {:member, member}, 1}]})
+        end
+
+        send(impl, {:crdt_update, [{:remove, {:member, List.last(members)}}]})
+        :sys.resume(impl)
+      end)
+
+    expected =
+      members
+      |> Enum.drop(-1)
+      |> MapSet.new(fn {member, node} -> {:"#{member}.Crdt", node} end)
+
+    assert length(updates) == 1, "expected one neighbour update, got #{length(updates)}"
+    assert hd(updates) == expected
+
+    updates =
+      capture_neighbour_updates(impl, fn ->
+        send(impl, {:crdt_update, [{:remove, {:member, hd(members)}}]})
+      end)
+
+    {removed, removed_node} = hd(members)
+    assert updates == [MapSet.delete(expected, {:"#{removed}.Crdt", removed_node})]
+  end
+
+  defp capture_neighbour_updates(impl, fun) do
+    :erlang.trace(impl, true, [:send, {:tracer, self()}])
+    fun.()
+    :sys.get_state(impl)
+    :sys.get_state(impl)
+
+    ref = :erlang.trace_delivered(impl)
+    assert_receive {:trace_delivered, ^impl, ^ref}, 5_000
+    :erlang.trace(impl, false, [:send])
+    collect_neighbour_updates(impl, [])
+  end
+
+  defp collect_neighbour_updates(impl, updates) do
+    receive do
+      {:trace, ^impl, :send, {:set_neighbours, neighbours}, _destination} ->
+        collect_neighbour_updates(impl, [MapSet.new(neighbours) | updates])
+
+      {:trace, ^impl, :send, _message, _destination} ->
+        collect_neighbour_updates(impl, updates)
+    after
+      0 -> Enum.reverse(updates)
     end
   end
 end

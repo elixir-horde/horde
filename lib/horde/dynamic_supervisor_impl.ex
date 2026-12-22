@@ -17,6 +17,7 @@ defmodule Horde.DynamicSupervisorImpl do
             processes_by_id: nil,
             process_pid_to_id: nil,
             local_process_count: 0,
+            neighbours_update_pending: false,
             waiting_for_quorum: [],
             supervisor_ref_to_name: %{},
             name_to_supervisor_ref: %{},
@@ -363,6 +364,10 @@ defmodule Horde.DynamicSupervisorImpl do
     {:noreply, set_members(members, state)}
   end
 
+  def handle_info(:update_crdt_neighbours, state) do
+    {:noreply, set_crdt_neighbours(%{state | neighbours_update_pending: false})}
+  end
+
   def handle_info({:proxy_operation, msg, reply_to}, state) do
     handle_info({:proxy_operation, msg, reply_to, :infinity}, state)
   end
@@ -417,7 +422,7 @@ defmodule Horde.DynamicSupervisorImpl do
         monitor_supervisors(new_state)
         |> set_own_node_status()
         |> handle_quorum_change()
-        |> set_crdt_neighbours()
+        |> maybe_schedule_neighbours_update(state.members != new_state.members)
         |> handoff_processes()
       else
         new_state
@@ -669,6 +674,16 @@ defmodule Horde.DynamicSupervisorImpl do
     send(crdt_name(state.name), {:set_neighbours, crdt_names})
 
     state
+  end
+
+  defp maybe_schedule_neighbours_update(state, false), do: state
+
+  defp maybe_schedule_neighbours_update(%{neighbours_update_pending: true} = state, true),
+    do: state
+
+  defp maybe_schedule_neighbours_update(state, true) do
+    send(self(), :update_crdt_neighbours)
+    %{state | neighbours_update_pending: true}
   end
 
   defp processes_for_node(node_name) do

@@ -19,6 +19,7 @@ defmodule Horde.RegistryImpl do
             listeners: [atom()],
             transport: module(),
             lookup_timeout: pos_integer(),
+            neighbours_update_pending: boolean(),
             pending_conflicts: %{optional(term()) => {Horde.Cluster.member(), pid(), term()}}
           }
 
@@ -32,6 +33,7 @@ defmodule Horde.RegistryImpl do
               listeners: [],
               transport: Horde.ClusterTransport.Erlang,
               lookup_timeout: 5_000,
+              neighbours_update_pending: false,
               pending_conflicts: %{}
   end
 
@@ -132,6 +134,15 @@ defmodule Horde.RegistryImpl do
     {:noreply, new_state}
   end
 
+  def handle_info(:update_crdt_neighbours, state) do
+    neighbours =
+      MapSet.delete(state.members, fully_qualified_name(state.name))
+      |> crdt_names()
+
+    send(crdt_name(state.name), {:set_neighbours, neighbours})
+    {:noreply, %{state | neighbours_update_pending: false}}
+  end
+
   def handle_info({:EXIT, pid, _reason}, state) do
     case :ets.take(state.pids_ets_table, pid) do
       [{_pid, keys}] ->
@@ -190,15 +201,10 @@ defmodule Horde.RegistryImpl do
 
     :ets.insert(state.members_ets_table, {member, 1})
 
-    neighbours =
-      MapSet.delete(new_members, fully_qualified_name(state.name))
-      |> crdt_names()
-
-    send(crdt_name(state.name), {:set_neighbours, neighbours})
-
     new_nodes = Enum.map(new_members, fn {_name, node} -> node end) |> MapSet.new()
 
     %{state | members: new_members, nodes: new_nodes}
+    |> maybe_schedule_neighbours_update(new_members != state.members)
     |> retry_pending_conflicts(member)
   end
 
@@ -209,6 +215,7 @@ defmodule Horde.RegistryImpl do
     new_nodes = Enum.map(new_members, fn {_name, node} -> node end) |> MapSet.new()
 
     %{state | members: new_members, nodes: new_nodes}
+    |> maybe_schedule_neighbours_update(new_members != state.members)
   end
 
   defp process_diff(state, {:remove, {:registry, key}}) do
@@ -289,6 +296,16 @@ defmodule Horde.RegistryImpl do
   defp process_diff(state, {:add, {:registry, key}, value}) do
     :ets.insert(state.registry_ets_table, {key, value})
     state
+  end
+
+  defp maybe_schedule_neighbours_update(state, false), do: state
+
+  defp maybe_schedule_neighbours_update(%{neighbours_update_pending: true} = state, true),
+    do: state
+
+  defp maybe_schedule_neighbours_update(state, true) do
+    send(self(), :update_crdt_neighbours)
+    %{state | neighbours_update_pending: true}
   end
 
   # A global CRDT cleanup is only safe when a confirmed live process can
