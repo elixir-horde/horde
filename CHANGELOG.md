@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Require Elixir 1.14 or newer and DeltaCrdt 0.6.6 or newer.
+- Prevent local process starts and redistribution after a dynamic supervisor begins shutting down.
 - Allow configuring DeltaCrdt's opt-in causal history pruning for registries and dynamic supervisors via `:delta_crdt_options`.
 
 ## 0.10.0
