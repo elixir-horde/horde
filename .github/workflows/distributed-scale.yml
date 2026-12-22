@@ -1,0 +1,54 @@
+name: Distributed scale
+
+on:
+  workflow_dispatch:
+    inputs:
+      nodes:
+        description: Number of distributed Horde nodes
+        type: choice
+        options:
+          - "10"
+          - "50"
+          - "101"
+        default: "101"
+        required: true
+
+jobs:
+  scale:
+    name: Scale (${{ inputs.nodes }} nodes)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      HORDE_SCALE_NODES: ${{ inputs.nodes }}
+      ERL_FLAGS: "+S 1:1 +A 1 +SDcpu 1 +SDio 1 -kernel prevent_overlapping_partitions false"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: erlef/setup-beam@v1
+        with:
+          elixir-version: "1.20"
+          otp-version: "29"
+      - run: mix deps.get
+      - name: Run distributed scale test
+        shell: bash
+        run: |
+          set -o pipefail
+          (
+            while true; do
+              printf '%s ' "$(date -u +%FT%TZ)"
+              awk '/^(MemTotal|MemAvailable|SwapTotal|SwapFree):/ {printf "%s=%s_kB ", $1, $2}' /proc/meminfo
+              ps -eo comm=,rss= | awk '$1 == "beam.smp" {count++; rss += $2} END {printf "beam_processes=%d beam_rss_sum_kB=%d\n", count, rss}'
+              sleep 5
+            done
+          ) > scale-memory.log &
+          monitor=$!
+          trap 'kill "$monitor" 2>/dev/null || :; wait "$monitor" 2>/dev/null || :' EXIT
+          mix test test/scale_test.exs --include scale --max-cases 1 2>&1 | tee scale-test.log
+      - name: Upload scale results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: distributed-scale-${{ inputs.nodes }}
+          path: |
+            scale-test.log
+            scale-memory.log
+          if-no-files-found: warn

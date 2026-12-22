@@ -6,10 +6,13 @@ defmodule TestApp.Application do
   use Application
 
   def start(_type, _args) do
+    sync_interval = Application.get_env(:test_app, :sync_interval, 30)
+
     children = [
       {Horde.DynamicSupervisor,
-       name: TestSup, strategy: :one_for_one, delta_crdt_options: [sync_interval: 30]},
-      {Horde.Registry, name: TestReg, keys: :unique, delta_crdt_options: [sync_interval: 30]}
+       name: TestSup, strategy: :one_for_one, delta_crdt_options: [sync_interval: sync_interval]},
+      {Horde.Registry,
+       name: TestReg, keys: :unique, delta_crdt_options: [sync_interval: sync_interval]}
     ]
 
     opts = [strategy: :one_for_one, name: TestApp.Supervisor]
