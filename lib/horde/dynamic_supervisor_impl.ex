@@ -437,6 +437,8 @@ defmodule Horde.DynamicSupervisorImpl do
 
   def has_membership_changed?([]), do: false
 
+  defp handoff_processes(%{shutting_down: true} = state), do: state
+
   defp handoff_processes(state) do
     this_node = fully_qualified_name(state.name)
 
@@ -495,6 +497,9 @@ defmodule Horde.DynamicSupervisorImpl do
   end
 
   defp update_processes(state, []), do: state
+
+  defp update_process(%{shutting_down: true} = state, {:add, {:process, _}, {nil, _}}),
+    do: state
 
   defp update_process(state, {:add, {:process, _child_id}, {nil, child_spec}}) do
     this_name = fully_qualified_name(state.name)

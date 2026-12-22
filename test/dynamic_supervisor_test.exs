@@ -2,6 +2,35 @@ defmodule DynamicSupervisorTest do
   require Logger
   use ExUnit.Case
 
+  defmodule ControlledShutdownWorker do
+    use GenServer
+
+    def start_link({parent, _id}), do: GenServer.start_link(__MODULE__, parent)
+
+    @impl true
+    def init(parent) do
+      Process.flag(:trap_exit, true)
+      send(parent, {:controlled_started, self()})
+      {:ok, {parent, false}}
+    end
+
+    @impl true
+    def handle_info(:release, {parent, _released}), do: {:noreply, {parent, true}}
+
+    @impl true
+    def terminate(_reason, {parent, released}) do
+      send(parent, {:controlled_stopping, self()})
+
+      unless released do
+        receive do
+          :release -> :ok
+        after
+          15_000 -> :ok
+        end
+      end
+    end
+  end
+
   defp do_setup(_context) do
     n1 = :"horde_#{:rand.uniform(100_000_000)}"
     n2 = :"horde_#{:rand.uniform(100_000_000)}"
@@ -439,6 +468,187 @@ defmodule DynamicSupervisorTest do
   end
 
   describe "graceful shutdown" do
+    test "does not hand off through a stopped ProcessesSupervisor" do
+      name = :shutdown_race_stopped_supervisor
+      peer = {:shutdown_race_missing_survivor, node()}
+
+      start_supervised!(
+        {Horde.DynamicSupervisor,
+         name: name, strategy: :one_for_one, process_redistribution: :active},
+        id: name,
+        restart: :temporary
+      )
+
+      assert {:ok, _} =
+               Horde.DynamicSupervisor.start_child(
+                 name,
+                 {Task, fn -> Process.sleep(:infinity) end}
+               )
+
+      impl = Process.whereis(name)
+      root = Process.whereis(:"#{name}.Supervisor")
+      processes_supervisor = Process.whereis(:"#{name}.ProcessesSupervisor")
+      processes_ref = Process.monitor(processes_supervisor)
+      _ = :sys.get_state(impl)
+      :ok = :sys.suspend(root)
+
+      try do
+        :ok = :sys.suspend(impl)
+        :sys.replace_state(impl, &%{&1 | shutting_down: true})
+        Process.exit(processes_supervisor, :kill)
+        assert_receive {:DOWN, ^processes_ref, :process, ^processes_supervisor, _reason}
+
+        send(
+          impl,
+          {:crdt_update,
+           [
+             {:add, {:member, peer}, 1},
+             {:add, {:member_node_info, peer},
+              %Horde.DynamicSupervisor.Member{
+                name: peer,
+                status: :alive
+              }}
+           ]}
+        )
+
+        :ok = :sys.resume(impl)
+        assert %{shutting_down: true} = :sys.get_state(impl)
+      after
+        :sys.resume(root)
+      end
+    end
+
+    test "waits for a child to stop before handing it off during active redistribution" do
+      owner = :shutdown_race_owner
+      survivor = :shutdown_race_survivor
+      members = [owner, survivor]
+      parent = self()
+
+      for name <- members do
+        start_supervised!(
+          {Horde.DynamicSupervisor,
+           name: name,
+           strategy: :one_for_one,
+           process_redistribution: :active,
+           delta_crdt_options: [sync_interval: 20]},
+          id: name,
+          restart: :temporary
+        )
+      end
+
+      ds_members =
+        Enum.map(members, fn name ->
+          %Horde.DynamicSupervisor.Member{name: {name, node()}, status: :alive}
+        end)
+
+      spec =
+        Enum.find_value(1..100, fn id ->
+          spec = %{
+            id: id,
+            start: {ControlledShutdownWorker, :start_link, [{parent, id}]},
+            shutdown: 15_000
+          }
+
+          case Horde.UniformDistribution.choose_node(spec, ds_members) do
+            {:ok, %{name: {^owner, _}}} -> spec
+            _ -> nil
+          end
+        end)
+
+      assert spec, "could not find a child assigned to the owner"
+      assert {:ok, original} = Horde.DynamicSupervisor.start_child(owner, spec)
+      assert_receive {:controlled_started, ^original}
+      original_ref = Process.monitor(original)
+
+      for name <- members do
+        assert :ok = Horde.Cluster.set_members(name, members)
+      end
+
+      [{child_id, _}] = :ets.tab2list(:sys.get_state(owner).processes_by_id)
+
+      assert_eventually(fn ->
+        match?(
+          {{^owner, _}, _, ^original},
+          DeltaCrdt.get(:"#{survivor}.Crdt", {:process, child_id})
+        )
+      end)
+
+      impl = Process.whereis(owner)
+      impl_ref = Process.monitor(impl)
+      own_member = {owner, node()}
+
+      # Delay the shutdown diff until the child supervisor is terminating the worker.
+      :sys.replace_state(:"#{owner}.Crdt", fn state ->
+        on_diffs = fn diffs ->
+          if Enum.any?(diffs, fn
+               {:add, {:member_node_info, ^own_member}, %{status: :shutting_down}} -> true
+               _ -> false
+             end) do
+            send(parent, {:shutdown_diff, diffs})
+          else
+            Horde.DynamicSupervisorImpl.on_diffs(owner, diffs)
+          end
+        end
+
+        %{state | on_diffs: on_diffs}
+      end)
+
+      stop_task = Task.async(fn -> Horde.DynamicSupervisor.stop(owner) end)
+      assert_receive {:shutdown_diff, diffs}, 2_000
+      assert_receive {:controlled_stopping, ^original}, 2_000
+      send(impl, {:crdt_update, diffs})
+
+      refute_receive {:DOWN, ^impl_ref, :process, ^impl, _reason}, 5_300
+      refute_received {:controlled_started, _replacement}
+      assert Process.alive?(original)
+
+      send(original, :release)
+      assert_receive {:DOWN, ^original_ref, :process, ^original, _reason}, 2_000
+      assert_receive {:controlled_started, replacement}, 5_000
+      assert replacement != original
+      send(replacement, :release)
+      assert :ok = Task.await(stop_task, 5_000)
+    end
+
+    test "does not start a relinquished child while shutting down" do
+      name = :shutdown_race_late_child
+      parent = self()
+
+      start_supervised!(
+        {Horde.DynamicSupervisor, name: name, strategy: :one_for_one},
+        id: name,
+        restart: :temporary
+      )
+
+      impl = Process.whereis(name)
+      assert :ok = GenServer.call(impl, :horde_shutting_down)
+
+      member = {name, node()}
+      info = %Horde.DynamicSupervisor.Member{name: member, status: :alive}
+
+      spec = %{
+        id: :late,
+        start:
+          {Task, :start_link,
+           [
+             fn ->
+               send(parent, :late_child_started)
+               Process.sleep(:infinity)
+             end
+           ]}
+      }
+
+      send(
+        impl,
+        {:crdt_update,
+         [{:add, {:member_node_info, member}, info}, {:add, {:process, :late}, {nil, spec}}]}
+      )
+
+      _ = :sys.get_state(impl)
+
+      refute_receive :late_child_started, 100
+    end
+
     test "stopping a node moves processes over when they are ready" do
       # NOTE: here I had to disable redistribution on node :up, otherwise 
       # sometimes horde would kill the :fast process for redistribution when 
