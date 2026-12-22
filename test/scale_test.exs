@@ -28,13 +28,14 @@ defmodule ScaleTest do
       end)
 
     timed("configure membership", fn ->
-      for {name, members} <- [
-            {TestReg, Enum.map(nodes, &{TestReg, &1})},
-            {TestSup, Enum.map(nodes, &{TestSup, &1})}
-          ],
-          node <- nodes do
-        assert :ok = :erpc.call(node, Horde.Cluster, :set_members, [name, members])
+      for name <- [TestReg, TestSup] do
+        members = Enum.map(nodes, &{name, &1})
+        assert :ok = :erpc.call(hd(nodes), Horde.Cluster, :set_members, [name, members])
       end
+    end)
+
+    timed("converge membership", fn ->
+      await_snapshots(nodes, %{}, %{})
     end)
 
     registry_entries =
@@ -72,10 +73,10 @@ defmodule ScaleTest do
     timed("stop one node and recover its children", fn ->
       assert :ok = LocalCluster.stop(cluster, failed_node)
 
-      for node <- survivors do
-        members = Enum.map(survivors, &{TestReg, &1})
-        assert :ok = :erpc.call(node, Horde.Cluster, :set_members, [TestReg, members])
-      end
+      registry_members = Enum.map(survivors, &{TestReg, &1})
+
+      assert :ok =
+               :erpc.call(hd(survivors), Horde.Cluster, :set_members, [TestReg, registry_members])
 
       recovered =
         eventually("recover children on surviving nodes", fn ->
@@ -99,10 +100,13 @@ defmodule ScaleTest do
           end
         end)
 
-      for node <- survivors do
-        members = Enum.map(survivors, &{TestSup, &1})
-        assert :ok = :erpc.call(node, Horde.Cluster, :set_members, [TestSup, members])
-      end
+      supervisor_members = Enum.map(survivors, &{TestSup, &1})
+
+      assert :ok =
+               :erpc.call(hd(survivors), Horde.Cluster, :set_members, [
+                 TestSup,
+                 supervisor_members
+               ])
 
       remaining_registry =
         Map.new(registry_entries, fn {key, [{pid, nil}] = entries} ->
