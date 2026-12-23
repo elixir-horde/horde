@@ -27,6 +27,13 @@ defmodule ScaleTest do
         {cluster, nodes}
       end)
 
+    diagnostics_path = System.get_env("HORDE_SCALE_DIAGNOSTICS", "scale-diagnostics.log")
+
+    start_supervised!(
+      {Task, fn -> sample_diagnostics(nodes, diagnostics_path) end},
+      id: :scale_diagnostics
+    )
+
     timed("configure membership", fn ->
       for name <- [TestReg, TestSup] do
         members = Enum.map(nodes, &{name, &1})
@@ -42,7 +49,12 @@ defmodule ScaleTest do
       timed("register a process on each node", fn ->
         for {node, index} <- Enum.with_index(nodes), into: %{} do
           key = "scale-registry-#{index}"
-          assert {:ok, pid} = :erpc.call(node, ScaleHelper, :register, [key])
+
+          assert {:ok, pid} =
+                   timed("register #{key} on #{node}", fn ->
+                     :erpc.call(node, ScaleHelper, :register, [key])
+                   end)
+
           assert node(pid) == node
           {key, [{pid, nil}]}
         end
@@ -56,7 +68,12 @@ defmodule ScaleTest do
       timed("start distributed children", fn ->
         for {node, index} <- Enum.with_index(nodes), into: %{} do
           key = "scale-child-#{index}"
-          assert {:ok, pid} = :erpc.call(node, ScaleHelper, :start_child, [key])
+
+          assert {:ok, pid} =
+                   timed("start #{key} through #{node}", fn ->
+                     :erpc.call(node, ScaleHelper, :start_child, [key])
+                   end)
+
           {key, pid}
         end
       end)
@@ -80,8 +97,8 @@ defmodule ScaleTest do
 
       recovered =
         eventually("recover children on surviving nodes", fn ->
-          case :erpc.call(hd(survivors), ScaleHelper, :snapshot, [[]]) do
-            %{children: child_pids} ->
+          case :erpc.call(hd(survivors), ScaleHelper, :recovery_snapshot, []) do
+            {:ok, %{children: child_pids}} ->
               pids =
                 Map.new(child_pids, fn
                   {key, [pid]} when is_pid(pid) -> {key, pid}
@@ -97,6 +114,10 @@ defmodule ScaleTest do
               else
                 {:retry, pids}
               end
+
+            {:retry, detail} ->
+              IO.puts("[scale] recovery query timed out: #{inspect(detail, limit: :infinity)}")
+              {:retry, detail}
           end
         end)
 
@@ -182,6 +203,23 @@ defmodule ScaleTest do
     {microseconds, result} = :timer.tc(fun)
     IO.puts("[scale] #{label}: #{Float.round(microseconds / 1_000_000, 2)}s")
     result
+  end
+
+  defp sample_diagnostics(nodes, path) do
+    {samples, bad_nodes} = :rpc.multicall(nodes, ScaleHelper, :diagnostics, [], 5_000)
+
+    entry = %{
+      timestamp: DateTime.utc_now(),
+      samples: samples,
+      bad_nodes: bad_nodes
+    }
+
+    File.write!(path, inspect(entry, limit: :infinity, printable_limit: :infinity) <> "\n", [
+      :append
+    ])
+
+    Process.sleep(10_000)
+    sample_diagnostics(nodes, path)
   end
 
   defp node_count do

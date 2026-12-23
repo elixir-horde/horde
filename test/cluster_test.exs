@@ -76,6 +76,24 @@ defmodule ClusterTest do
   end
 
   describe ".set_members/2" do
+    test "scale recovery reports a busy registry without discarding the convergence deadline" do
+      :sys.suspend(TestReg)
+
+      try do
+        assert {:retry,
+                %{
+                  timeout: {:timeout, {GenServer, :call, [TestReg, :members, 5_000]}},
+                  diagnostics: %{processes: processes}
+                }} = ScaleHelper.recovery_snapshot()
+
+        assert processes[TestReg][:status] == :waiting
+      after
+        :sys.resume(TestReg)
+      end
+
+      assert {:ok, %{registry_members: %MapSet{}}} = ScaleHelper.recovery_snapshot()
+    end
+
     test "coalesces registry neighbour updates during a membership burst" do
       name = :batch_registry
 

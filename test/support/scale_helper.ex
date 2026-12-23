@@ -18,6 +18,45 @@ defmodule ScaleHelper do
     {:ok, pid}
   end
 
+  def diagnostics do
+    names = [TestSup, TestReg, TestSup.Crdt, TestReg.Crdt, TestSup.ProcessesSupervisor]
+
+    %{
+      node: node(),
+      schedulers: :erlang.system_info(:schedulers_online),
+      dirty_cpu_schedulers: :erlang.system_info(:dirty_cpu_schedulers_online),
+      dirty_io_schedulers: :erlang.system_info(:dirty_io_schedulers),
+      run_queue: :erlang.statistics(:run_queue),
+      memory: :erlang.memory(:total),
+      processes:
+        Map.new(names, fn name ->
+          info =
+            case Process.whereis(name) do
+              nil ->
+                :not_running
+
+              pid ->
+                Process.info(pid, [
+                  :status,
+                  :message_queue_len,
+                  :reductions,
+                  :memory,
+                  :current_stacktrace
+                ])
+            end
+
+          {name, info}
+        end)
+    }
+  end
+
+  def recovery_snapshot do
+    {:ok, snapshot([])}
+  catch
+    :exit, {:timeout, {GenServer, :call, _args}} = reason ->
+      {:retry, %{timeout: reason, diagnostics: diagnostics()}}
+  end
+
   def snapshot(keys) do
     supervisor = :sys.get_state(TestSup)
 

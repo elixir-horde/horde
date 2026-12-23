@@ -20,6 +20,7 @@ jobs:
     timeout-minutes: 30
     env:
       HORDE_SCALE_NODES: ${{ inputs.nodes }}
+      HORDE_SCALE_DIAGNOSTICS: scale-diagnostics.log
       ERL_FLAGS: "-kernel prevent_overlapping_partitions false"
     steps:
       - uses: actions/checkout@v4
@@ -32,11 +33,18 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
+          printf 'cpus=%s\n' "$(nproc)" > scale-cpu.log
           (
             while true; do
               printf '%s ' "$(date -u +%FT%TZ)"
               awk '/^(MemTotal|MemAvailable|SwapTotal|SwapFree):/ {printf "%s=%s_kB ", $1, $2}' /proc/meminfo
               ps -eo comm=,rss= | awk '$1 == "beam.smp" {count++; rss += $2} END {printf "beam_processes=%d beam_rss_sum_kB=%d\n", count, rss}'
+              {
+                date -u +%FT%TZ
+                head -n 1 /proc/stat
+                cat /proc/loadavg
+                ps -eo pid,comm,pcpu,nlwp,rss --sort=-pcpu | head -n 16
+              } >> scale-cpu.log
               sleep 5
             done
           ) > scale-memory.log &
@@ -51,4 +59,6 @@ jobs:
           path: |
             scale-test.log
             scale-memory.log
+            scale-cpu.log
+            scale-diagnostics.log
           if-no-files-found: warn
