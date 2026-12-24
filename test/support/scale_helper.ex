@@ -55,6 +55,9 @@ defmodule ScaleHelper do
   catch
     :exit, {:timeout, {GenServer, :call, _args}} = reason ->
       {:retry, %{timeout: reason, diagnostics: diagnostics()}}
+
+    :exit, {:timeout, {:sys, :get_state, _args}} = reason ->
+      {:retry, %{timeout: reason, diagnostics: diagnostics()}}
   end
 
   def snapshot(keys) do

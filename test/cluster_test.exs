@@ -94,6 +94,44 @@ defmodule ClusterTest do
       assert {:ok, %{registry_members: %MapSet{}}} = ScaleHelper.recovery_snapshot()
     end
 
+    test "scale recovery reports a busy supervisor during state inspection" do
+      parent = self()
+
+      blocker =
+        Task.async(fn ->
+          :sys.replace_state(
+            TestSup,
+            fn state ->
+              send(parent, :supervisor_blocked)
+
+              receive do
+                :release_scale_inspection -> state
+              after
+                10_000 -> state
+              end
+            end,
+            15_000
+          )
+        end)
+
+      assert_receive :supervisor_blocked
+
+      try do
+        assert {:retry,
+                %{
+                  timeout: {:timeout, {:sys, :get_state, [TestSup]}},
+                  diagnostics: %{processes: processes}
+                }} = ScaleHelper.recovery_snapshot()
+
+        assert processes[TestSup][:status] == :waiting
+      after
+        send(TestSup, :release_scale_inspection)
+        Task.await(blocker, 15_000)
+      end
+
+      assert {:ok, %{supervisor_members: %MapSet{}}} = ScaleHelper.recovery_snapshot()
+    end
+
     test "coalesces registry neighbour updates during a membership burst" do
       name = :batch_registry
 
